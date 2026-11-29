@@ -1,0 +1,36 @@
+# glm5.3-mixed
+
+GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
+
+当前状态: 端到端可用, 单流 decode **~39ms/token (~26 tok/s)**, 数值逐层与 numpy 参考对照通过 (详见 docs/allocation_and_quant.md §4.6)。
+
+## 用法
+
+```bash
+source $CANN_HOME/set_env.sh   # 必须, 否则 dlopen libacl_rt.so 失败
+python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|max] [--temp 0.7] [--raw]
+```
+
+环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2` 输出每 token 相位分解。
+
+## 目录
+
+- `docs/` — 设计文档: `allocation_and_quant.md` (分配/量化/KV/时间预算/实测进度), `local_format.md` (纯二进制权重布局规范)
+- `engine/` — 引擎: `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `npu/kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`; `test_*.py` 为数值对照测试
+- `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
+- `tests/` — 硬件微基准: `host_pin` (pinned/zero-copy), `npu_fanout` (多芯并发小拷贝/拥塞延迟)
+- `research/` — 模型选型与格式调研的原始材料
+- `vendor/` — gguf-py (官方 q4_K 解码) 与 compressed-tensors 解包参考; `llama.cpp/` 为浅 clone (不入库, 编译 libggml-base.so 供离线量化用: `git clone --depth 1 https://github.com/ggml-org/llama.cpp vendor/llama.cpp`)
+
+## 权重
+
+权重不在本仓库, 位于 `/root/local_llm/models/`:
+
+- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 docs/local_format.md): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB) + `npu_packed/` 8 芯 W4A8 包 (378GB)
+- 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
+
+## 构建
+
+```bash
+cd engine && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++
+```

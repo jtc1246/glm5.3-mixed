@@ -1,0 +1,2752 @@
+{
+  "sha": "96e0b4dd42a8eff26d97d628ed21a9466a884543",
+  "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/96e0b4dd42a8eff26d97d628ed21a9466a884543",
+  "tree": [
+    {
+      "path": ".buildkite",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "7ec4597f308c8549c39d8567dca03d1c8f4a9ee2",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/7ec4597f308c8549c39d8567dca03d1c8f4a9ee2"
+    },
+    {
+      "path": ".buildkite/docker",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "62f1e0fa1269acce87820be372713f86fcc146f0",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/62f1e0fa1269acce87820be372713f86fcc146f0"
+    },
+    {
+      "path": ".buildkite/docker/Dockerfile.xpu",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fba477f0b1bbc47296f642e8d2a7da817c61f2d0",
+      "size": 1475,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fba477f0b1bbc47296f642e8d2a7da817c61f2d0"
+    },
+    {
+      "path": ".buildkite/pipeline.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bb2f131dc36f1b456031b6cc0427530842e2f7bc",
+      "size": 1707,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/bb2f131dc36f1b456031b6cc0427530842e2f7bc"
+    },
+    {
+      "path": ".buildkite/test-check",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "e3c3c039d9f49ba1b772a9215e3b92dfb6e3ca9f",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/e3c3c039d9f49ba1b772a9215e3b92dfb6e3ca9f"
+    },
+    {
+      "path": ".buildkite/test-check/scripts",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "32b5da61e15421d8eb6a8b74109512009c80e95f",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/32b5da61e15421d8eb6a8b74109512009c80e95f"
+    },
+    {
+      "path": ".buildkite/test-check/scripts/image-build-xpu.sh",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cbe3b6e1188111a6f350fdee18763d3ec53d71ae",
+      "size": 795,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/cbe3b6e1188111a6f350fdee18763d3ec53d71ae"
+    },
+    {
+      "path": ".buildkite/test-check/scripts/test-check-xpu.sh",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b5fb9edf8dc7c7393a6ae4d6e7bf6464ea3fe51f",
+      "size": 1215,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b5fb9edf8dc7c7393a6ae4d6e7bf6464ea3fe51f"
+    },
+    {
+      "path": ".buildkite/test-check/scripts/test-check.sh",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "455a340eac9f73b09e3301a8e789a4a88a2a64dd",
+      "size": 823,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/455a340eac9f73b09e3301a8e789a4a88a2a64dd"
+    },
+    {
+      "path": ".buildkite/test-check/test-check-H100duo.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "920230cd906b12f8d27ee0048490961af7d2c3ab",
+      "size": 1436,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/920230cd906b12f8d27ee0048490961af7d2c3ab"
+    },
+    {
+      "path": ".buildkite/test-check/test-check-L4solo.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fa10d2e784423ce75c28aefc2c3b10487bd3a7da",
+      "size": 1034,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fa10d2e784423ce75c28aefc2c3b10487bd3a7da"
+    },
+    {
+      "path": ".buildkite/test-check/test-check-xpu.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f4fdf5153f7f8f09ff7fe5d10499a7cc06a9f9e3",
+      "size": 447,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f4fdf5153f7f8f09ff7fe5d10499a7cc06a9f9e3"
+    },
+    {
+      "path": ".claude",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3d55891bfed13a58338eea8a79a3b9baaf275704",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/3d55891bfed13a58338eea8a79a3b9baaf275704"
+    },
+    {
+      "path": ".claude/skills",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "cf29af8d22fdf430da326965c17d1499e0510949",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/cf29af8d22fdf430da326965c17d1499e0510949"
+    },
+    {
+      "path": ".claude/skills/style.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "771705ce806e4801ba04c64450c98f45116369b1",
+      "size": 287,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/771705ce806e4801ba04c64450c98f45116369b1"
+    },
+    {
+      "path": ".claude/skills/test.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6946e445eb3ce11202ea595aed93e4cc92388bfd",
+      "size": 626,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6946e445eb3ce11202ea595aed93e4cc92388bfd"
+    },
+    {
+      "path": ".coderabbit.yaml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "821792647a015b92417afe0fb8343194e6922bdf",
+      "size": 3606,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/821792647a015b92417afe0fb8343194e6922bdf"
+    },
+    {
+      "path": ".github",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3d7a7ceb1c93c0847c8df52ba40ebf7e3fdb9355",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/3d7a7ceb1c93c0847c8df52ba40ebf7e3fdb9355"
+    },
+    {
+      "path": ".github/.gitkeep",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": ".github/actions",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9bb9e4210c9cc7eb18b90a6efeedbf160e21d3aa",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/9bb9e4210c9cc7eb18b90a6efeedbf160e21d3aa"
+    },
+    {
+      "path": ".github/actions/test",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "fcbda0b7c1c3a807e52a5ec70110b0b1ac048826",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/fcbda0b7c1c3a807e52a5ec70110b0b1ac048826"
+    },
+    {
+      "path": ".github/actions/test/action.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6b2ed9e9dfcf79de95c7fa2750b7b36bcd85c81e",
+      "size": 2596,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6b2ed9e9dfcf79de95c7fa2750b7b36bcd85c81e"
+    },
+    {
+      "path": ".github/mergify.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "739649cb4d3bab1154ae95c8f5639121340abda1",
+      "size": 2346,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/739649cb4d3bab1154ae95c8f5639121340abda1"
+    },
+    {
+      "path": ".github/scripts",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c7df19d8b0da8315ea4963edbc945d6add545adb",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/c7df19d8b0da8315ea4963edbc945d6add545adb"
+    },
+    {
+      "path": ".github/scripts/step-status",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "4739dcaa2223a571967c867c1c8b04875e0c831f",
+      "size": 257,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4739dcaa2223a571967c867c1c8b04875e0c831f"
+    },
+    {
+      "path": ".github/workflows",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "a5f465b3968ac8a52b1d34b5f96c2f3507480489",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/a5f465b3968ac8a52b1d34b5f96c2f3507480489"
+    },
+    {
+      "path": ".github/workflows/quality-check.yaml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c204b8afb7e012109878455d77275248488344a1",
+      "size": 674,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c204b8afb7e012109878455d77275248488344a1"
+    },
+    {
+      "path": ".github/workflows/stale.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1f5430662ceba3e9275e8aae4811bb07ef474f79",
+      "size": 1698,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1f5430662ceba3e9275e8aae4811bb07ef474f79"
+    },
+    {
+      "path": ".gitignore",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9fc60d03f88bb8e15d4048f7c99c86ef8b375cd6",
+      "size": 3254,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9fc60d03f88bb8e15d4048f7c99c86ef8b375cd6"
+    },
+    {
+      "path": ".pre-commit-config.yaml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4d521fb32d42e6876bab24cdbf14431ac6fbeaae",
+      "size": 3009,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4d521fb32d42e6876bab24cdbf14431ac6fbeaae"
+    },
+    {
+      "path": ".readthedocs.yaml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "79d72fcbb86ebe98f41a6336d407a6ed11a19db6",
+      "size": 335,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/79d72fcbb86ebe98f41a6336d407a6ed11a19db6"
+    },
+    {
+      "path": "LICENSE",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64",
+      "size": 11357,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/261eeb9e9f8b2b4b0d119366dda99c6fd7d35c64"
+    },
+    {
+      "path": "Makefile",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "597253a9fc523131faeaa27fc2b9b696f80494b0",
+      "size": 1335,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/597253a9fc523131faeaa27fc2b9b696f80494b0"
+    },
+    {
+      "path": "README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fe1dc619c2110c1321ac4796dd01922dee6112f4",
+      "size": 8522,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fe1dc619c2110c1321ac4796dd01922dee6112f4"
+    },
+    {
+      "path": "SECURITY.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "63efd0e541f7a3cdbe0e80f39a9cf23ed80c33ff",
+      "size": 4611,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/63efd0e541f7a3cdbe0e80f39a9cf23ed80c33ff"
+    },
+    {
+      "path": "benchmarks",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "2f8510fca7f9ef7ffffe51071518423d48d48b0b",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/2f8510fca7f9ef7ffffe51071518423d48d48b0b"
+    },
+    {
+      "path": "benchmarks/benchmark_disk_load_context.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9617b91a382a6b87e6c3f4a2501e2b2b5fbeec41",
+      "size": 4976,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9617b91a382a6b87e6c3f4a2501e2b2b5fbeec41"
+    },
+    {
+      "path": "benchmarks/benchmark_fused_fp4_pack.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a1b69b9fda9153cb8c04dde58dd1d4cd7bd44a87",
+      "size": 8274,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a1b69b9fda9153cb8c04dde58dd1d4cd7bd44a87"
+    },
+    {
+      "path": "benchmarks/benchmark_impl_backend.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6d9d15cf8b7726a803207941734f3367d1d3ebe2",
+      "size": 6174,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6d9d15cf8b7726a803207941734f3367d1d3ebe2"
+    },
+    {
+      "path": "benchmarks/benchmark_quantize_triton.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4b3d0cfecd5e9d82bc24fc47b54e0e8005d82839",
+      "size": 9497,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4b3d0cfecd5e9d82bc24fc47b54e0e8005d82839"
+    },
+    {
+      "path": "docs",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3b297af32dde46004504bd1ffb38db48fdc264a5",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/3b297af32dde46004504bd1ffb38db48fdc264a5"
+    },
+    {
+      "path": "docs/.nav.yml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4fb8ce210d3ce463c078df407627046053f8cc88",
+      "size": 103,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4fb8ce210d3ce463c078df407627046053f8cc88"
+    },
+    {
+      "path": "docs/Makefile",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b715e7c2a10f2c40524532e883cf42ffe89b3363",
+      "size": 690,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b715e7c2a10f2c40524532e883cf42ffe89b3363"
+    },
+    {
+      "path": "docs/api",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c49e2511fd2b8646570e03c22f9cce0b331e3a30",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/c49e2511fd2b8646570e03c22f9cce0b331e3a30"
+    },
+    {
+      "path": "docs/api/index.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "855c60eeb95f7ae9c819c0292a4f5ffdc604e5ea",
+      "size": 148,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/855c60eeb95f7ae9c819c0292a4f5ffdc604e5ea"
+    },
+    {
+      "path": "docs/getting-started",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9e446bc5f3e3b16e3514c58162c621dca003d6b3",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/9e446bc5f3e3b16e3514c58162c621dca003d6b3"
+    },
+    {
+      "path": "docs/getting-started/install.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "381f1441fb22866d23e277162b9a8127cb746a52",
+      "size": 5227,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/381f1441fb22866d23e277162b9a8127cb746a52"
+    },
+    {
+      "path": "docs/index.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0a45a3a59927b8a0b72928792b2ad7a6405400c0",
+      "size": 2719,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/0a45a3a59927b8a0b72928792b2ad7a6405400c0"
+    },
+    {
+      "path": "docs/scripts",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "f1dcbe9f338bff99bd26d4f0908a9fd33e6e17ce",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/f1dcbe9f338bff99bd26d4f0908a9fd33e6e17ce"
+    },
+    {
+      "path": "docs/scripts/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391",
+      "size": 0,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    },
+    {
+      "path": "docs/scripts/zensical_gen_files.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8b88563ff5f5bc755d5998d6014edf236a4f4cdd",
+      "size": 12770,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8b88563ff5f5bc755d5998d6014edf236a4f4cdd"
+    },
+    {
+      "path": "examples",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ef308dabdb742a680383836b1dcba49dccfcfe6a",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/ef308dabdb742a680383836b1dcba49dccfcfe6a"
+    },
+    {
+      "path": "examples/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9c720b0760b49fbe84c981b1b49a0aed9f136619",
+      "size": 1397,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9c720b0760b49fbe84c981b1b49a0aed9f136619"
+    },
+    {
+      "path": "examples/compress_int8.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "49c47e659de80608b01fbe25d9dac9f405c625a2",
+      "size": 5226,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/49c47e659de80608b01fbe25d9dac9f405c625a2"
+    },
+    {
+      "path": "examples/compress_nvfp4.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "63069d8f1ba6fd504d2fe24140e8879ecb990fbf",
+      "size": 4848,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/63069d8f1ba6fd504d2fe24140e8879ecb990fbf"
+    },
+    {
+      "path": "examples/compress_nvfp4_fp8.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "37e728b02954f1cbf2853c595ec664e7a2ded2e8",
+      "size": 6942,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/37e728b02954f1cbf2853c595ec664e7a2ded2e8"
+    },
+    {
+      "path": "examples/compress_w4a16.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7d56e54b1ef66c3256e7c534de372cd5b05b98fa",
+      "size": 4478,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7d56e54b1ef66c3256e7c534de372cd5b05b98fa"
+    },
+    {
+      "path": "examples/convert_checkpoint",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "42fd9c4d7e114504383d09dbc8c631854d7b0c36",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/42fd9c4d7e114504383d09dbc8c631854d7b0c36"
+    },
+    {
+      "path": "examples/convert_checkpoint/autoawq_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "60e937818c2d7768a1b2d93c7b6c6f4ede3a1981",
+      "size": 492,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/60e937818c2d7768a1b2d93c7b6c6f4ede3a1981"
+    },
+    {
+      "path": "examples/convert_checkpoint/deepseek32_fpblock_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4ce684241cfbb1ae739c47c865d6cf792345c3ee",
+      "size": 1030,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4ce684241cfbb1ae739c47c865d6cf792345c3ee"
+    },
+    {
+      "path": "examples/convert_checkpoint/kimi_k26_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "82fda17555243e120eca62d1d6d73cfcf28c16f9",
+      "size": 877,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/82fda17555243e120eca62d1d6d73cfcf28c16f9"
+    },
+    {
+      "path": "examples/convert_checkpoint/qwen3_fpblock_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bcb0ecbac38abb4eb825ad10b88dc87f17a5c041",
+      "size": 750,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/bcb0ecbac38abb4eb825ad10b88dc87f17a5c041"
+    },
+    {
+      "path": "examples/convert_checkpoint/qwen3_nvfp4_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ab63037dae43da787123157ea07005085bd256f3",
+      "size": 967,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ab63037dae43da787123157ea07005085bd256f3"
+    },
+    {
+      "path": "examples/convert_checkpoint/qwen3vl_expert_prune_example.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "152331d471d6c41dc8b86d893ab092fa9c2520af",
+      "size": 951,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/152331d471d6c41dc8b86d893ab092fa9c2520af"
+    },
+    {
+      "path": "examples/int4_config.json",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c9c39796e9a2748d2b7c8d82e0b5b70c4808b4ec",
+      "size": 302,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c9c39796e9a2748d2b7c8d82e0b5b70c4808b4ec"
+    },
+    {
+      "path": "examples/int8_config.json",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6e80b40f6b3fd376e57019dda4e8238cc9d5a3d0",
+      "size": 479,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6e80b40f6b3fd376e57019dda4e8238cc9d5a3d0"
+    },
+    {
+      "path": "examples/mixed_precision_config.json",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "87d377e3a8c5a60d13a0d726a8737b0d9dc8f70c",
+      "size": 1267,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/87d377e3a8c5a60d13a0d726a8737b0d9dc8f70c"
+    },
+    {
+      "path": "pyproject.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c34d3d9f70c4b4f0923ff6f4e42ec0d4cef58f30",
+      "size": 587,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c34d3d9f70c4b4f0923ff6f4e42ec0d4cef58f30"
+    },
+    {
+      "path": "pytest-xpu.ini",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "48c8ae560b21bea69315b7cce086a53fa0bc7712",
+      "size": 814,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/48c8ae560b21bea69315b7cce086a53fa0bc7712"
+    },
+    {
+      "path": "setup.cfg",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4f8387ddea6a08588a9adb2825f481fc17c1d76a",
+      "size": 391,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4f8387ddea6a08588a9adb2825f481fc17c1d76a"
+    },
+    {
+      "path": "setup.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "50f3b7ba55e954bca209236d93ffcedd9a6e7ceb",
+      "size": 3932,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/50f3b7ba55e954bca209236d93ffcedd9a6e7ceb"
+    },
+    {
+      "path": "src",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c3657abbbfdfaa7c86b3bc7c9022455f733b8ec7",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/c3657abbbfdfaa7c86b3bc7c9022455f733b8ec7"
+    },
+    {
+      "path": "src/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "src/compressed_tensors",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3f5d680e232da6cb778ec3070d7567b8312cf154",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/3f5d680e232da6cb778ec3070d7567b8312cf154"
+    },
+    {
+      "path": "src/compressed_tensors/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "501d2c3d6d1d914860955a10c199747d573fba09",
+      "size": 700,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/501d2c3d6d1d914860955a10c199747d573fba09"
+    },
+    {
+      "path": "src/compressed_tensors/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a8c08a086b8bb0be0351a47b7fae86136a09c829",
+      "size": 441,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a8c08a086b8bb0be0351a47b7fae86136a09c829"
+    },
+    {
+      "path": "src/compressed_tensors/compressors",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "69807223fde614fc2729c07e780a5afcc3dc94a5",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/69807223fde614fc2729c07e780a5afcc3dc94a5"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4c257d4b5266a9fdb5a25d519447b64f7304d2b8",
+      "size": 373,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4c257d4b5266a9fdb5a25d519447b64f7304d2b8"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "839c5de0f51fb168e05b6c032585b710e2a72a5f",
+      "size": 9569,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/839c5de0f51fb168e05b6c032585b710e2a72a5f"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/dense",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "1c316937b2de4b035abdc03fdf50303841d85013",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/1c316937b2de4b035abdc03fdf50303841d85013"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/dense/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aac661a164eb2a0655cb41636e4aa45a84f748d1",
+      "size": 144,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aac661a164eb2a0655cb41636e4aa45a84f748d1"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/dense/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e1956e2017e6832c162fa0f42057cddd38d12dfe",
+      "size": 1841,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e1956e2017e6832c162fa0f42057cddd38d12dfe"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/format.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3323a87efe1cea61a70e9fd440b4a5600dac37ae",
+      "size": 3955,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/3323a87efe1cea61a70e9fd440b4a5600dac37ae"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/model_compressors",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "033a2a180f97dffacc319f09fab0b7370efab68a",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/033a2a180f97dffacc319f09fab0b7370efab68a"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/model_compressors/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6f9a3bfc4c031b934580becb5aa675585ded9edc",
+      "size": 157,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6f9a3bfc4c031b934580becb5aa675585ded9edc"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/model_compressors/model_compressor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "293bc3896eaff35821f5a0640854c76ea68af6df",
+      "size": 11956,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/293bc3896eaff35821f5a0640854c76ea68af6df"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mx_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d196fee1f922c11a6c294ec4caee6f35ed3653f4",
+      "size": 1449,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d196fee1f922c11a6c294ec4caee6f35ed3653f4"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp4",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "78f622c658769973edbaa1881af89e2ac8766769",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/78f622c658769973edbaa1881af89e2ac8766769"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp4/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aac661a164eb2a0655cb41636e4aa45a84f748d1",
+      "size": 144,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aac661a164eb2a0655cb41636e4aa45a84f748d1"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp4/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f33a75b89f1c0b7c83b119409e51db43500ecc66",
+      "size": 2291,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f33a75b89f1c0b7c83b119409e51db43500ecc66"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp6",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "2a76bd552bf7b2b35bba3ba81a8e637f7976c28b",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/2a76bd552bf7b2b35bba3ba81a8e637f7976c28b"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp6/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aac661a164eb2a0655cb41636e4aa45a84f748d1",
+      "size": 144,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aac661a164eb2a0655cb41636e4aa45a84f748d1"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp6/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c94c473b55f4d8c89ee4a57554535f3025322f2c",
+      "size": 2655,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c94c473b55f4d8c89ee4a57554535f3025322f2c"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp6/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "890dfd6901e2b088ab3fe5f33786f3f2dfb9223a",
+      "size": 1885,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/890dfd6901e2b088ab3fe5f33786f3f2dfb9223a"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp8",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "18615331a4f9e9c83ea3a7215852c0c547ea8852",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/18615331a4f9e9c83ea3a7215852c0c547ea8852"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp8/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aac661a164eb2a0655cb41636e4aa45a84f748d1",
+      "size": 144,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aac661a164eb2a0655cb41636e4aa45a84f748d1"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/mxfp8/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b497d92797b2cf4657441e1c09f8b2bf71869750",
+      "size": 3692,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b497d92797b2cf4657441e1c09f8b2bf71869750"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/naive_quantized",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d99c658471831db99e52a1b9f4d92969ebab3773",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/d99c658471831db99e52a1b9f4d92969ebab3773"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/naive_quantized/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aac661a164eb2a0655cb41636e4aa45a84f748d1",
+      "size": 144,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aac661a164eb2a0655cb41636e4aa45a84f748d1"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/naive_quantized/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7719c40b3795fdbacce911d13e7df188635bef70",
+      "size": 5545,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7719c40b3795fdbacce911d13e7df188635bef70"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/nvfp4",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "02d95ce22b1e5486d3c98d324c0d12b9c45d331d",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/02d95ce22b1e5486d3c98d324c0d12b9c45d331d"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/nvfp4/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7040c9621f0e0adfae55e75448d9cef42f783fe2",
+      "size": 167,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7040c9621f0e0adfae55e75448d9cef42f783fe2"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/nvfp4/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "35004502df32792d729687657e3edd31ac8e7121",
+      "size": 5169,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/35004502df32792d729687657e3edd31ac8e7121"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/nvfp4/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "892794718b783bbe977ed0277312882cbd1b758b",
+      "size": 16173,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/892794718b783bbe977ed0277312882cbd1b758b"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/pack_quantized",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "f0c145900c3928b08329b201462d0ca988bf563a",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/f0c145900c3928b08329b201462d0ca988bf563a"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/pack_quantized/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7040c9621f0e0adfae55e75448d9cef42f783fe2",
+      "size": 167,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7040c9621f0e0adfae55e75448d9cef42f783fe2"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/pack_quantized/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "efcf71cf98a4c68cf55ea7f47afea81373d3a061",
+      "size": 7850,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/efcf71cf98a4c68cf55ea7f47afea81373d3a061"
+    },
+    {
+      "path": "src/compressed_tensors/compressors/pack_quantized/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7a210cfaef88acf9646f53193eebe65e35a07678",
+      "size": 6113,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7a210cfaef88acf9646f53193eebe65e35a07678"
+    },
+    {
+      "path": "src/compressed_tensors/config",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "0aef264f953599be48f04a34b52e1d4eaea92836",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/0aef264f953599be48f04a34b52e1d4eaea92836"
+    },
+    {
+      "path": "src/compressed_tensors/config/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c19bcd23f6120cf6a079d0cff09cb32f21bb1973",
+      "size": 258,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c19bcd23f6120cf6a079d0cff09cb32f21bb1973"
+    },
+    {
+      "path": "src/compressed_tensors/config/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9af581d6bb4282f31458036cccf5ee0eba835dfb",
+      "size": 3567,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9af581d6bb4282f31458036cccf5ee0eba835dfb"
+    },
+    {
+      "path": "src/compressed_tensors/config/dense.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b5b4a499d66f9e1ed1abc7c6a8094b6972d271e8",
+      "size": 807,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b5b4a499d66f9e1ed1abc7c6a8094b6972d271e8"
+    },
+    {
+      "path": "src/compressed_tensors/config/expert_sparsity.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aa10e5b6628f4d330fa52e7c3169d0f5c6a8fa34",
+      "size": 1869,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aa10e5b6628f4d330fa52e7c3169d0f5c6a8fa34"
+    },
+    {
+      "path": "src/compressed_tensors/config/sparse_24_bitmask.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6f2ad78666df91956d195a640b712ae4318d6d8c",
+      "size": 891,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6f2ad78666df91956d195a640b712ae4318d6d8c"
+    },
+    {
+      "path": "src/compressed_tensors/config/sparse_bitmask.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "03b4865c5a080d720f4957ea0fc72c91768d67a5",
+      "size": 798,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/03b4865c5a080d720f4957ea0fc72c91768d67a5"
+    },
+    {
+      "path": "src/compressed_tensors/distributed",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "5a9f3eec1c500eb3186cc3090dcd6f232ac9c6be",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/5a9f3eec1c500eb3186cc3090dcd6f232ac9c6be"
+    },
+    {
+      "path": "src/compressed_tensors/distributed/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9e3bb1227e2b05d5b68b260a4842554efceed2e6",
+      "size": 45,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9e3bb1227e2b05d5b68b260a4842554efceed2e6"
+    },
+    {
+      "path": "src/compressed_tensors/distributed/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "be2c12a247a8faf1dc9949b51f4131e8210012c7",
+      "size": 600,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/be2c12a247a8faf1dc9949b51f4131e8210012c7"
+    },
+    {
+      "path": "src/compressed_tensors/distributed/assign.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "05d3bffb6c1dcc48f092c12fc9e1ddd2d946f2dd",
+      "size": 1706,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/05d3bffb6c1dcc48f092c12fc9e1ddd2d946f2dd"
+    },
+    {
+      "path": "src/compressed_tensors/distributed/module_parallel.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c8d9de3e6a5dfad89d5306ec618751dbf49365f8",
+      "size": 3755,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c8d9de3e6a5dfad89d5306ec618751dbf49365f8"
+    },
+    {
+      "path": "src/compressed_tensors/distributed/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "05d2269ef3ce07bf6b29cfacab052b177f1a4a75",
+      "size": 3617,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/05d2269ef3ce07bf6b29cfacab052b177f1a4a75"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9e2bc3c0d64568ef454014dceb61770e43be6738",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/9e2bc3c0d64568ef454014dceb61770e43be6738"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "00b0580dc4572fe46356b40f751242f405c86797",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/00b0580dc4572fe46356b40f751242f405c86797"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c4d597a90b9ade498d2c96f68079c22bccaccac5",
+      "size": 235,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c4d597a90b9ade498d2c96f68079c22bccaccac5"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/convert_checkpoint.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e3979c12ca35a3ed13ff9ab24abda7f89102aa4c",
+      "size": 10331,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e3979c12ca35a3ed13ff9ab24abda7f89102aa4c"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/convert_file.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ba98881e9bfaba332e2d0b015f69e172996e646a",
+      "size": 6159,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ba98881e9bfaba332e2d0b015f69e172996e646a"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "8975c6ab2bf024232401bd6386d3d75f9728ed81",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/8975c6ab2bf024232401bd6386d3d75f9728ed81"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "552c665da7a6a70396000be055f0b85f72754538",
+      "size": 321,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/552c665da7a6a70396000be055f0b85f72754538"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/autoawq.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "39e8f4ab4d8cb3a588c9416d5525618f635aa65e",
+      "size": 10642,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/39e8f4ab4d8cb3a588c9416d5525618f635aa65e"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "789b8b562dd0770e15abf680f1ce2e792c8dd5b0",
+      "size": 7392,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/789b8b562dd0770e15abf680f1ce2e792c8dd5b0"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/ct_dequantizer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5c5990e7eac7de244df890ad4067c8733a236a5c",
+      "size": 6827,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5c5990e7eac7de244df890ad4067c8733a236a5c"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/fp8block_dequantizer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5c7b34bbe5616c3facd196f37e71379d4b2d4162",
+      "size": 7568,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5c7b34bbe5616c3facd196f37e71379d4b2d4162"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/magnitude_expert_pruner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "490eaf1faa662518caf71fc7f163f311a74da21d",
+      "size": 12738,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/490eaf1faa662518caf71fc7f163f311a74da21d"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/converters/modelopt_nvfp4.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7a500416e8401d188b437127344d1197f6a77552",
+      "size": 7742,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7a500416e8401d188b437127344d1197f6a77552"
+    },
+    {
+      "path": "src/compressed_tensors/entrypoints/convert/memory.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "bd924fd48fb1aced3f11c8e177042c48dac539c0",
+      "size": 13391,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/bd924fd48fb1aced3f11c8e177042c48dac539c0"
+    },
+    {
+      "path": "src/compressed_tensors/linear",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "bd4c20506541b01b62653e5c7cb665de3c548c4d",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/bd4c20506541b01b62653e5c7cb665de3c548c4d"
+    },
+    {
+      "path": "src/compressed_tensors/linear/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "src/compressed_tensors/linear/compressed_linear.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b2f3b1c09020f0f84e9ab0520ea7937b5ced6461",
+      "size": 637,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b2f3b1c09020f0f84e9ab0520ea7937b5ced6461"
+    },
+    {
+      "path": "src/compressed_tensors/logger.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c7d5a81a25e89be40ea5407e699323b5ef124af9",
+      "size": 4465,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c7d5a81a25e89be40ea5407e699323b5ef124af9"
+    },
+    {
+      "path": "src/compressed_tensors/modeling",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "2b2fb748bd906a292d9a5939bda1b4cfd5b48164",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/2b2fb748bd906a292d9a5939bda1b4cfd5b48164"
+    },
+    {
+      "path": "src/compressed_tensors/modeling/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0548a49b1d1c3a874c7bedf3558b5a5d07389eed",
+      "size": 184,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/0548a49b1d1c3a874c7bedf3558b5a5d07389eed"
+    },
+    {
+      "path": "src/compressed_tensors/modeling/attention.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "36aada41965a2ea010f4674a93faae1144905bd6",
+      "size": 4696,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/36aada41965a2ea010f4674a93faae1144905bd6"
+    },
+    {
+      "path": "src/compressed_tensors/modeling/kvcache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ce6d9a58c89da49126cf4b425d9587398e8d120a",
+      "size": 7171,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ce6d9a58c89da49126cf4b425d9587398e8d120a"
+    },
+    {
+      "path": "src/compressed_tensors/offload",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "6dca012ec9f1f98984829a3de58e0f5ef6f3a483",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/6dca012ec9f1f98984829a3de58e0f5ef6f3a483"
+    },
+    {
+      "path": "src/compressed_tensors/offload/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "177d20e8271f188117ca7c477f23d8cbb32486aa",
+      "size": 32791,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/177d20e8271f188117ca7c477f23d8cbb32486aa"
+    },
+    {
+      "path": "src/compressed_tensors/offload/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f0d88d70e89030cc24e3ceffed349ba2cda11d21",
+      "size": 11283,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f0d88d70e89030cc24e3ceffed349ba2cda11d21"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "9f3d7221cffe4dfdd7824eff68b5f0048176aec4",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/9f3d7221cffe4dfdd7824eff68b5f0048176aec4"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6456ecd8348b5a57cbe384e5d295d4678defc6d5",
+      "size": 456,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6456ecd8348b5a57cbe384e5d295d4678defc6d5"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cd20a80b976a152b0837b09fa2303f017d954917",
+      "size": 11602,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/cd20a80b976a152b0837b09fa2303f017d954917"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/cpu.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ad57127656a441d046b1cf0e2aeba37af5e84cf3",
+      "size": 2125,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ad57127656a441d046b1cf0e2aeba37af5e84cf3"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/device.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c648f78c5cb65046172870998cbbae41516a0fcb",
+      "size": 2377,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c648f78c5cb65046172870998cbbae41516a0fcb"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/disk.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f7eef1749eded07008532dfb62a3bcd00ccfd9e7",
+      "size": 10119,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f7eef1749eded07008532dfb62a3bcd00ccfd9e7"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/disk_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f218ed60c31206b3215e5d4dff81638a1d99cc97",
+      "size": 4202,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f218ed60c31206b3215e5d4dff81638a1d99cc97"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/dist_batch.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "51680600acc4812840db3b4fd82554c8a091a7db",
+      "size": 9145,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/51680600acc4812840db3b4fd82554c8a091a7db"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/dist_cpu.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "03b9c95f2d6bc3b10215b34aedf10f1aa000dded",
+      "size": 3552,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/03b9c95f2d6bc3b10215b34aedf10f1aa000dded"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/dist_device.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e9663ef1217e0bf5acbd16e85c6a22850a0161c5",
+      "size": 1469,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e9663ef1217e0bf5acbd16e85c6a22850a0161c5"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/dist_disk.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ae2ff117961dc387fe747afa471dc39266741821",
+      "size": 3265,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ae2ff117961dc387fe747afa471dc39266741821"
+    },
+    {
+      "path": "src/compressed_tensors/offload/cache/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "77105b4803401bd81e8a71f8374ec38f079b1132",
+      "size": 3412,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/77105b4803401bd81e8a71f8374ec38f079b1132"
+    },
+    {
+      "path": "src/compressed_tensors/offload/convert",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ab8337536fab1135a51777ed4e5b4630fe96bb0c",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/ab8337536fab1135a51777ed4e5b4630fe96bb0c"
+    },
+    {
+      "path": "src/compressed_tensors/offload/convert/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d11d27aed26ab6b7ce2c147de4dc2d5391feae66",
+      "size": 210,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d11d27aed26ab6b7ce2c147de4dc2d5391feae66"
+    },
+    {
+      "path": "src/compressed_tensors/offload/convert/from_accelerate.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3c5d8c79488d05e23db4819ca72057f8fd3ec907",
+      "size": 10009,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/3c5d8c79488d05e23db4819ca72057f8fd3ec907"
+    },
+    {
+      "path": "src/compressed_tensors/offload/convert/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ed1b49651d105d437f50568aa855e0e25c435f89",
+      "size": 1589,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ed1b49651d105d437f50568aa855e0e25c435f89"
+    },
+    {
+      "path": "src/compressed_tensors/offload/convert/to_accelerate.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7b902b0f049174f05f08263bc9760dda2bc0e101",
+      "size": 5558,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7b902b0f049174f05f08263bc9760dda2bc0e101"
+    },
+    {
+      "path": "src/compressed_tensors/offload/dispatch.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7921c0fd75326453d73b43d0b8d71538d346d0c7",
+      "size": 13648,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7921c0fd75326453d73b43d0b8d71538d346d0c7"
+    },
+    {
+      "path": "src/compressed_tensors/offload/dist_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8beedffe475bc8bbab513ed25c33c4f6b5b81c21",
+      "size": 498,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8beedffe475bc8bbab513ed25c33c4f6b5b81c21"
+    },
+    {
+      "path": "src/compressed_tensors/offload/load.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fe17541b3297cc63e47a1f4e5a8bc1aa93e22c47",
+      "size": 7985,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fe17541b3297cc63e47a1f4e5a8bc1aa93e22c47"
+    },
+    {
+      "path": "src/compressed_tensors/offload/module.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2b34934c8cc50c07d15b7b0462cf5290db0006cd",
+      "size": 7431,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2b34934c8cc50c07d15b7b0462cf5290db0006cd"
+    },
+    {
+      "path": "src/compressed_tensors/offload/utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2063be592a423bd15c6dedf2ed6eb89b29e9e328",
+      "size": 8278,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2063be592a423bd15c6dedf2ed6eb89b29e9e328"
+    },
+    {
+      "path": "src/compressed_tensors/quantization",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "cbe981acc0f3ffc470878b57d13329772bad58a1",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/cbe981acc0f3ffc470878b57d13329772bad58a1"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d6de957207320fb0de51be467a165aee2effc39e",
+      "size": 280,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d6de957207320fb0de51be467a165aee2effc39e"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "c05a411cf347e4026d0878e0484127308eeedd18",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/c05a411cf347e4026d0878e0484127308eeedd18"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "445cdb38a5d659070cf61a64bb36abb855085b2b",
+      "size": 262,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/445cdb38a5d659070cf61a64bb36abb855085b2b"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/apply.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b95cc3acee8fc2792f7941900136033da69f252d",
+      "size": 9521,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b95cc3acee8fc2792f7941900136033da69f252d"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/compressed.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ea4fc30ca3e663a89417b90024a9426946e3a595",
+      "size": 1772,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ea4fc30ca3e663a89417b90024a9426946e3a595"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/forward.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c2bc76f2ea5c8d6a31f1329c3d1b39bf503307d0",
+      "size": 8874,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c2bc76f2ea5c8d6a31f1329c3d1b39bf503307d0"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/forward_helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0d50dd8309d108beaa9b80ca8cd6d99979bea769",
+      "size": 17508,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/0d50dd8309d108beaa9b80ca8cd6d99979bea769"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aab583362fba65051ec2d18fa74109b952226b26",
+      "size": 434,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aab583362fba65051ec2d18fa74109b952226b26"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/lifecycle/initialize.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ae0e5c8fe1d66797b9faff00fb2f23b071ee23fa",
+      "size": 12200,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ae0e5c8fe1d66797b9faff00fb2f23b071ee23fa"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/quant_args.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "85b68741a4530c1074934c63fca509fcad77e5e4",
+      "size": 17009,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/85b68741a4530c1074934c63fca509fcad77e5e4"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/quant_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b5ff2ffcdf94b987e25b954ec6ed95a9cc86f972",
+      "size": 15872,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b5ff2ffcdf94b987e25b954ec6ed95a9cc86f972"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/quant_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6ec8f9f821d65f60dbab963de3fd60c1daa0f91e",
+      "size": 2450,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6ec8f9f821d65f60dbab963de3fd60c1daa0f91e"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/quant_scheme.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1d53aadd616aa0b0c9a93ffe1305258ab49ff6a2",
+      "size": 13881,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1d53aadd616aa0b0c9a93ffe1305258ab49ff6a2"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "84343dd940c7745efe752a4610905a069d8b711f",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/84343dd940c7745efe752a4610905a069d8b711f"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "16fd30712bde4a45cd5f418530209de70aa3089b",
+      "size": 222,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/16fd30712bde4a45cd5f418530209de70aa3089b"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils/fp4_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a9b7f5166940c4397cea8839be9d481c2a834e0c",
+      "size": 3007,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a9b7f5166940c4397cea8839be9d481c2a834e0c"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils/fp6_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5a4684918bea15d1f72e29ca9ec7c11787a0b2cf",
+      "size": 1510,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5a4684918bea15d1f72e29ca9ec7c11787a0b2cf"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5e3eeb888c2cac583737c92e26cc7a235d80b40b",
+      "size": 14974,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5e3eeb888c2cac583737c92e26cc7a235d80b40b"
+    },
+    {
+      "path": "src/compressed_tensors/quantization/utils/mxfp_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cac8a2af509bcb35516f46ae4d8deabc949b9f43",
+      "size": 5622,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/cac8a2af509bcb35516f46ae4d8deabc949b9f43"
+    },
+    {
+      "path": "src/compressed_tensors/registry",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "300207dd0aa9b04fad4290f6e621be27783bebee",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/300207dd0aa9b04fad4290f6e621be27783bebee"
+    },
+    {
+      "path": "src/compressed_tensors/registry/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b98728c08c1be206bcb8e65995551f0dd1e49256",
+      "size": 148,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b98728c08c1be206bcb8e65995551f0dd1e49256"
+    },
+    {
+      "path": "src/compressed_tensors/registry/registry.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b0615a1817c53e22ebacf2a903af23d739f8ca51",
+      "size": 11307,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b0615a1817c53e22ebacf2a903af23d739f8ca51"
+    },
+    {
+      "path": "src/compressed_tensors/transform",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "43fb92f3ec3c35bf005a731755d45d56b2ab43aa",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/43fb92f3ec3c35bf005a731755d45d56b2ab43aa"
+    },
+    {
+      "path": "src/compressed_tensors/transform/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ddf25a31814dddcd633e097db73e603aa00e88f3",
+      "size": 397,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ddf25a31814dddcd633e097db73e603aa00e88f3"
+    },
+    {
+      "path": "src/compressed_tensors/transform/apply.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a6048efe0e91d311a296051ede34115a3a50eb68",
+      "size": 2918,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a6048efe0e91d311a296051ede34115a3a50eb68"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "713e3b6af906a6640a2be89d329a6c3112619012",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/713e3b6af906a6640a2be89d329a6c3112619012"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory/base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b826e645bc2e4ebc57533ddeb20b4cb6ce822747",
+      "size": 7622,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b826e645bc2e4ebc57533ddeb20b4cb6ce822747"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory/hadamard.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "107656de29566f6d39926aac80217565b7cde86c",
+      "size": 4028,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/107656de29566f6d39926aac80217565b7cde86c"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory/matrix_multiply.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "36e6b82dcdde65ddd6523595b937331c9bf3e18c",
+      "size": 4670,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/36e6b82dcdde65ddd6523595b937331c9bf3e18c"
+    },
+    {
+      "path": "src/compressed_tensors/transform/factory/random_hadamard.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5273d32aa158d312bde9728013b0f5e1dc36a7ba",
+      "size": 1067,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5273d32aa158d312bde9728013b0f5e1dc36a7ba"
+    },
+    {
+      "path": "src/compressed_tensors/transform/transform_args.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c8166345e43e96b916b1be0e64c650e35777c922",
+      "size": 3107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c8166345e43e96b916b1be0e64c650e35777c922"
+    },
+    {
+      "path": "src/compressed_tensors/transform/transform_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "197bd9ab9bb238e5b499096943d3c00e6ba8939c",
+      "size": 1137,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/197bd9ab9bb238e5b499096943d3c00e6ba8939c"
+    },
+    {
+      "path": "src/compressed_tensors/transform/transform_scheme.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fae5da6663cbbcde8f6110cd1da3547d765bdbca",
+      "size": 1927,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fae5da6663cbbcde8f6110cd1da3547d765bdbca"
+    },
+    {
+      "path": "src/compressed_tensors/transform/utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "af1baf94b70a7393a774dfb9586ca98c446b0dc1",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/af1baf94b70a7393a774dfb9586ca98c446b0dc1"
+    },
+    {
+      "path": "src/compressed_tensors/transform/utils/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "src/compressed_tensors/transform/utils/hadamard.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "41a539b32d385f34071a05b8419d4c12454094ff",
+      "size": 5207,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/41a539b32d385f34071a05b8419d4c12454094ff"
+    },
+    {
+      "path": "src/compressed_tensors/transform/utils/hadamards.safetensors",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9624e008623e86678a2da7f27000106e03055257",
+      "size": 1436901,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9624e008623e86678a2da7f27000106e03055257"
+    },
+    {
+      "path": "src/compressed_tensors/transform/utils/matrix.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e2cbc03ed7a358329264e3ff2b74fa892675652b",
+      "size": 5342,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e2cbc03ed7a358329264e3ff2b74fa892675652b"
+    },
+    {
+      "path": "src/compressed_tensors/utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "705b51245d9541b3f37484f0f1d727c2da6a898c",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/705b51245d9541b3f37484f0f1d727c2da6a898c"
+    },
+    {
+      "path": "src/compressed_tensors/utils/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8644795e2589a55cb997c74bc49de998d3da0b33",
+      "size": 401,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8644795e2589a55cb997c74bc49de998d3da0b33"
+    },
+    {
+      "path": "src/compressed_tensors/utils/binary_search.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "224c8230ab0b44e8e79596654dc0acda11c47b2b",
+      "size": 842,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/224c8230ab0b44e8e79596654dc0acda11c47b2b"
+    },
+    {
+      "path": "src/compressed_tensors/utils/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9b96896af7057c46d34270fe39aa728ae56cce07",
+      "size": 16524,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9b96896af7057c46d34270fe39aa728ae56cce07"
+    },
+    {
+      "path": "src/compressed_tensors/utils/impl_backend.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6460a977a0a575e7c97d7c530667372f78d90b8d",
+      "size": 4835,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6460a977a0a575e7c97d7c530667372f78d90b8d"
+    },
+    {
+      "path": "src/compressed_tensors/utils/internal.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "90f1a4406dcf829f0b0ae33c064a4aab48b53e9b",
+      "size": 472,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/90f1a4406dcf829f0b0ae33c064a4aab48b53e9b"
+    },
+    {
+      "path": "src/compressed_tensors/utils/match.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "abe14f988bc149153f350ac70d111344312c4f0f",
+      "size": 19395,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/abe14f988bc149153f350ac70d111344312c4f0f"
+    },
+    {
+      "path": "src/compressed_tensors/utils/module.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "67e8b6f8b904cdd6e7a615590d9204008f34a36f",
+      "size": 2235,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/67e8b6f8b904cdd6e7a615590d9204008f34a36f"
+    },
+    {
+      "path": "src/compressed_tensors/utils/moe.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e67df3345d617bdf9fead33436e679c1788e600b",
+      "size": 4113,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e67df3345d617bdf9fead33436e679c1788e600b"
+    },
+    {
+      "path": "src/compressed_tensors/utils/mtp.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a0cde4c6d1b28eea3c8ddd8114b24339429d32ab",
+      "size": 3483,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a0cde4c6d1b28eea3c8ddd8114b24339429d32ab"
+    },
+    {
+      "path": "src/compressed_tensors/utils/offload.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6f2a4b764f828c8d041164d630839f635a611cdd",
+      "size": 2557,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6f2a4b764f828c8d041164d630839f635a611cdd"
+    },
+    {
+      "path": "src/compressed_tensors/utils/permutations_24.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7863add140884492006f9753c4886abb5fe4b116",
+      "size": 2019,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7863add140884492006f9753c4886abb5fe4b116"
+    },
+    {
+      "path": "src/compressed_tensors/utils/safetensors_load.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "71f1ee3c9c3c861a0dcff9532a9c157c04b4a952",
+      "size": 20999,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/71f1ee3c9c3c861a0dcff9532a9c157c04b4a952"
+    },
+    {
+      "path": "src/compressed_tensors/utils/semi_structured_conversions.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9d02bf95ebcd8c46dca7192a9e9a69a10f933849",
+      "size": 12978,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9d02bf95ebcd8c46dca7192a9e9a69a10f933849"
+    },
+    {
+      "path": "src/compressed_tensors/utils/triton.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2f97067d9b3b136802cf418ab5c59e11eb4d38f7",
+      "size": 2586,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2f97067d9b3b136802cf418ab5c59e11eb4d38f7"
+    },
+    {
+      "path": "src/compressed_tensors/utils/type.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "53c2ba65d1239db4cdbee89de534baa9ca7d6a1c",
+      "size": 2112,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/53c2ba65d1239db4cdbee89de534baa9ca7d6a1c"
+    },
+    {
+      "path": "tests",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d965cde0b6ce61b02cc0fd5ca219ce375696d84d",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/d965cde0b6ce61b02cc0fd5ca219ce375696d84d"
+    },
+    {
+      "path": "tests/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4e681997f988396b41fccb0438f47764087cf67e",
+      "size": 3811,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4e681997f988396b41fccb0438f47764087cf67e"
+    },
+    {
+      "path": "tests/mock_observer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "026dca77f234c7d5aa9c03fb14076620b6d0ef03",
+      "size": 6228,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/026dca77f234c7d5aa9c03fb14076620b6d0ef03"
+    },
+    {
+      "path": "tests/test_compressors",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "712d8cf1441801902a21dd9015e475be6e7bfc46",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/712d8cf1441801902a21dd9015e475be6e7bfc46"
+    },
+    {
+      "path": "tests/test_compressors/distributed",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "e08c00842f5e4e49a8e4311ab38d92c043e7999a",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/e08c00842f5e4e49a8e4311ab38d92c043e7999a"
+    },
+    {
+      "path": "tests/test_compressors/distributed/test_distributed_compression.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1e7f59ef465edc946fa2c1389945fd5f77856e07",
+      "size": 11225,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1e7f59ef465edc946fa2c1389945fd5f77856e07"
+    },
+    {
+      "path": "tests/test_compressors/distributed/test_distributed_decompression.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "0ab5d5f4b4f80d46a9b8bd95609d584c02966cf8",
+      "size": 3318,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/0ab5d5f4b4f80d46a9b8bd95609d584c02966cf8"
+    },
+    {
+      "path": "tests/test_compressors/distributed/test_module_parallel.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5af62f1320271ca8c9bd8986fb3c2df393916f00",
+      "size": 2896,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5af62f1320271ca8c9bd8986fb3c2df393916f00"
+    },
+    {
+      "path": "tests/test_compressors/model_compressors",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "f4aebee4e927bbde214f83f7f53cccac8f7787ef",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/f4aebee4e927bbde214f83f7f53cccac8f7787ef"
+    },
+    {
+      "path": "tests/test_compressors/model_compressors/test_model_compressor.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "450dbf94478f09c62ada9818340c36c6cd1a77ee",
+      "size": 19108,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/450dbf94478f09c62ada9818340c36c6cd1a77ee"
+    },
+    {
+      "path": "tests/test_compressors/model_compressors/test_model_compressor_distributed.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dcc9e0a028bab908d797ef9782774d52f10295af",
+      "size": 11143,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/dcc9e0a028bab908d797ef9782774d52f10295af"
+    },
+    {
+      "path": "tests/test_compressors/model_compressors/test_transformers_integration.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3450af57468c1e77906e1511c6cdadbe7a88b98b",
+      "size": 5851,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/3450af57468c1e77906e1511c6cdadbe7a88b98b"
+    },
+    {
+      "path": "tests/test_compressors/test_compress_decompress_module.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d64da2c9dae4c1ac0b266e8774021ce8d65c4351",
+      "size": 7633,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d64da2c9dae4c1ac0b266e8774021ce8d65c4351"
+    },
+    {
+      "path": "tests/test_compressors/test_fp4_optimizations.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "62248cf1418210e2b0e5744f0a41937c38c00903",
+      "size": 3581,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/62248cf1418210e2b0e5744f0a41937c38c00903"
+    },
+    {
+      "path": "tests/test_compressors/test_fp4_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6031b73f4688f2e2baa61d99e6dbeba71718acfa",
+      "size": 7628,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6031b73f4688f2e2baa61d99e6dbeba71718acfa"
+    },
+    {
+      "path": "tests/test_compressors/test_fp8_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "50e52bc45485d1c085f8d83429126ea3ebe197b6",
+      "size": 5164,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/50e52bc45485d1c085f8d83429126ea3ebe197b6"
+    },
+    {
+      "path": "tests/test_compressors/test_int_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5134cf32110254ece466f5dbfbd6cd3116ec9481",
+      "size": 3218,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5134cf32110254ece466f5dbfbd6cd3116ec9481"
+    },
+    {
+      "path": "tests/test_compressors/test_mxfp4_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8de2f14f4ad8f73dbff8c067615d3d8c32b040c9",
+      "size": 3125,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8de2f14f4ad8f73dbff8c067615d3d8c32b040c9"
+    },
+    {
+      "path": "tests/test_compressors/test_mxfp6_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "cad61a447121658a980e2ada6a157fd6c0b63d6c",
+      "size": 1836,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/cad61a447121658a980e2ada6a157fd6c0b63d6c"
+    },
+    {
+      "path": "tests/test_compressors/test_mxfp8_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7f9f1b872422fb16c88eab1c324478cdf841ef23",
+      "size": 5646,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7f9f1b872422fb16c88eab1c324478cdf841ef23"
+    },
+    {
+      "path": "tests/test_compressors/test_pack_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "52330d5ecf5a04d1b2fd280d492d814d4d8b6998",
+      "size": 16381,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/52330d5ecf5a04d1b2fd280d492d814d4d8b6998"
+    },
+    {
+      "path": "tests/test_compressors/test_packed_asym_decompression.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "28f2a760d00503b3966a7e27eeffb5998dba8e46",
+      "size": 5471,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/28f2a760d00503b3966a7e27eeffb5998dba8e46"
+    },
+    {
+      "path": "tests/test_configs",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d9002aa96744126617ef4d6a4f693114fef82bf2",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/d9002aa96744126617ef4d6a4f693114fef82bf2"
+    },
+    {
+      "path": "tests/test_configs/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/test_configs/test_base.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7dfa60e6ae6d7ed314bee0dd678d176b9c4887e5",
+      "size": 1743,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7dfa60e6ae6d7ed314bee0dd678d176b9c4887e5"
+    },
+    {
+      "path": "tests/test_configs/test_expert_sparsity.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "94f9fad80e9654b3fbaa13c02db0f501494bad81",
+      "size": 1885,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/94f9fad80e9654b3fbaa13c02db0f501494bad81"
+    },
+    {
+      "path": "tests/test_configs/test_infer_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d39d551e1e38d5410063f4336311c6abd04e1358",
+      "size": 1550,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d39d551e1e38d5410063f4336311c6abd04e1358"
+    },
+    {
+      "path": "tests/test_entrypoints",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "53640edc9af1a7757551b1a1d0cb422da12048dc",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/53640edc9af1a7757551b1a1d0cb422da12048dc"
+    },
+    {
+      "path": "tests/test_entrypoints/convert",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "d44b006ec5175cdab58929557acd1bd80441e874",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/d44b006ec5175cdab58929557acd1bd80441e874"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "a0d1f65739c6e19f8a1ff047d040c68ebe23dbb8",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/a0d1f65739c6e19f8a1ff047d040c68ebe23dbb8"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_autoawq.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1459f84405d0b02a8e141c47509dcfaf547289bb",
+      "size": 9572,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1459f84405d0b02a8e141c47509dcfaf547289bb"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_build_inverse_weight_maps.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "62b81428acea070d20baf5ae10eaac0e92ef54d8",
+      "size": 4202,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/62b81428acea070d20baf5ae10eaac0e92ef54d8"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_chained_converters.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "59358cfde367f5df5e47c62c4d1fb09de99dcdbd",
+      "size": 4269,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/59358cfde367f5df5e47c62c4d1fb09de99dcdbd"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_ct_dequantizer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ed33959bfb256cce76790cb2dacf5c732e85008a",
+      "size": 7968,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ed33959bfb256cce76790cb2dacf5c732e85008a"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_fp8block_dequantizer.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ba050d68b97e1120d99447e32623ef4dbd83440e",
+      "size": 14780,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ba050d68b97e1120d99447e32623ef4dbd83440e"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_magnitude_expert_pruner.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "11750d50198cc75c8841d732d8429660a59d459e",
+      "size": 18224,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/11750d50198cc75c8841d732d8429660a59d459e"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/converters/test_modelopt_nvfp4.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "51412883e2e98f952ad008dc9c5ed90b3f32ba4b",
+      "size": 12748,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/51412883e2e98f952ad008dc9c5ed90b3f32ba4b"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/test_convert_checkpoint.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a6a8586af7be77709ed34f2093e4e0e6f8a81b3e",
+      "size": 22679,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a6a8586af7be77709ed34f2093e4e0e6f8a81b3e"
+    },
+    {
+      "path": "tests/test_entrypoints/convert/test_convert_memory.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c2f266be6bbdfdd9fa7957f7c30cca325b89dab8",
+      "size": 13129,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c2f266be6bbdfdd9fa7957f7c30cca325b89dab8"
+    },
+    {
+      "path": "tests/test_examples",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "11d58faa144c41ce1e140cc66df0cdd074d0baa7",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/11d58faa144c41ce1e140cc66df0cdd074d0baa7"
+    },
+    {
+      "path": "tests/test_examples/test_bitmask_compression_ipynb.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "94ab40a3f57368a773698df51010a050ee312423",
+      "size": 777,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/94ab40a3f57368a773698df51010a050ee312423"
+    },
+    {
+      "path": "tests/test_examples/test_compression_examples.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "743e599adbedccc7f4d4ad77efd4d66308554d44",
+      "size": 5778,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/743e599adbedccc7f4d4ad77efd4d66308554d44"
+    },
+    {
+      "path": "tests/test_modeling",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "b2c808671373ff53319117be5e32ff7f180b1067",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/b2c808671373ff53319117be5e32ff7f180b1067"
+    },
+    {
+      "path": "tests/test_modeling/test_attention_and_cache.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c11bc231f7270a2a55a7a9adbbc9c389de9a6fdb",
+      "size": 3217,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c11bc231f7270a2a55a7a9adbbc9c389de9a6fdb"
+    },
+    {
+      "path": "tests/test_modeling/test_deepseekv3_kvcache_quant.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "59bb9da32466162183fb1ee0956b915bafec7169",
+      "size": 2898,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/59bb9da32466162183fb1ee0956b915bafec7169"
+    },
+    {
+      "path": "tests/test_modeling/test_kvcache_structural_read.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "337be09f9d0b9abaed1c4ec7d7d35e7f6c878c33",
+      "size": 1650,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/337be09f9d0b9abaed1c4ec7d7d35e7f6c878c33"
+    },
+    {
+      "path": "tests/test_offload",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "3a63ad0ff7284f3ed3a9e393f3554324e9b64755",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/3a63ad0ff7284f3ed3a9e393f3554324e9b64755"
+    },
+    {
+      "path": "tests/test_offload/cache",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "52b4d54531288d622a463639bf850b55ccdddd93",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/52b4d54531288d622a463639bf850b55ccdddd93"
+    },
+    {
+      "path": "tests/test_offload/cache/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "60cb3c784f1b13d7aee9837410d24c6f5f02b893",
+      "size": 590,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/60cb3c784f1b13d7aee9837410d24c6f5f02b893"
+    },
+    {
+      "path": "tests/test_offload/cache/helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f693eb651c3e60cf01932c2c010d756d6a811af2",
+      "size": 6043,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f693eb651c3e60cf01932c2c010d756d6a811af2"
+    },
+    {
+      "path": "tests/test_offload/cache/test_cpu.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8eb4e1d9c49a2aa8c71ea85dfab835dffec2e5d4",
+      "size": 5366,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8eb4e1d9c49a2aa8c71ea85dfab835dffec2e5d4"
+    },
+    {
+      "path": "tests/test_offload/cache/test_device.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b83dd234b8bcc2f158d56d3dbbb82abe1ce6a5fe",
+      "size": 3385,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b83dd234b8bcc2f158d56d3dbbb82abe1ce6a5fe"
+    },
+    {
+      "path": "tests/test_offload/cache/test_disk.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "3dac52b4f92e4134d1bdf17a0031da1de0e92462",
+      "size": 15403,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/3dac52b4f92e4134d1bdf17a0031da1de0e92462"
+    },
+    {
+      "path": "tests/test_offload/cache/test_disk_parameter_dtype.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "37165973a037485df099388bc8dcbff83c13e21c",
+      "size": 4542,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/37165973a037485df099388bc8dcbff83c13e21c"
+    },
+    {
+      "path": "tests/test_offload/cache/test_dist_cpu.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b102c78d40a06496e51b443d6cf7984e8599b9ed",
+      "size": 7735,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b102c78d40a06496e51b443d6cf7984e8599b9ed"
+    },
+    {
+      "path": "tests/test_offload/cache/test_dist_device.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "63cd989132e64dd59c576c9178872d4d5abef449",
+      "size": 5696,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/63cd989132e64dd59c576c9178872d4d5abef449"
+    },
+    {
+      "path": "tests/test_offload/cache/test_dist_disk.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "fef15f837565fde965d8074e53dbb8398f1b92dc",
+      "size": 10275,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/fef15f837565fde965d8074e53dbb8398f1b92dc"
+    },
+    {
+      "path": "tests/test_offload/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ad00969c00e4bee011ddfc42ce465242bd5c40e9",
+      "size": 7301,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ad00969c00e4bee011ddfc42ce465242bd5c40e9"
+    },
+    {
+      "path": "tests/test_offload/convert",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ea3bf85986abb894e9b77d3f172cff63502b0da0",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/ea3bf85986abb894e9b77d3f172cff63502b0da0"
+    },
+    {
+      "path": "tests/test_offload/convert/test_convert.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b0e6b3e11b8a3542f49bd589d57180e9658f7cd1",
+      "size": 2620,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b0e6b3e11b8a3542f49bd589d57180e9658f7cd1"
+    },
+    {
+      "path": "tests/test_offload/convert/test_from_accelerate.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "512dd231242bd27cc9b5df12c03e8bdef07ab953",
+      "size": 7478,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/512dd231242bd27cc9b5df12c03e8bdef07ab953"
+    },
+    {
+      "path": "tests/test_offload/convert/test_to_accelerate.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d9dea3243dc5fbfd0549d2c7e1d72bc71f3ebdab",
+      "size": 3000,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d9dea3243dc5fbfd0549d2c7e1d72bc71f3ebdab"
+    },
+    {
+      "path": "tests/test_offload/test_conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "c8934f2c3a04c17021ce579a574a3bd031f146fd",
+      "size": 760,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/c8934f2c3a04c17021ce579a574a3bd031f146fd"
+    },
+    {
+      "path": "tests/test_offload/test_dispatch.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "85d06694f6a335297062021432cbce5fcd1ed60b",
+      "size": 12932,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/85d06694f6a335297062021432cbce5fcd1ed60b"
+    },
+    {
+      "path": "tests/test_offload/test_dispatch_dist.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "6c581d09f60f05c8c9f06dac28798f5a428ebb7c",
+      "size": 17329,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/6c581d09f60f05c8c9f06dac28798f5a428ebb7c"
+    },
+    {
+      "path": "tests/test_offload/test_interface.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ee4311d4e764648cbdbaa0e168ef2d8c1326662b",
+      "size": 10426,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ee4311d4e764648cbdbaa0e168ef2d8c1326662b"
+    },
+    {
+      "path": "tests/test_offload/test_load.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "aae98784754e76bd1feeeabe2d12cfcc9dca876b",
+      "size": 10840,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/aae98784754e76bd1feeeabe2d12cfcc9dca876b"
+    },
+    {
+      "path": "tests/test_offload/test_module.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "f97ab5b0f7050531d7174b2d53d9d3ffb5352d9d",
+      "size": 7697,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/f97ab5b0f7050531d7174b2d53d9d3ffb5352d9d"
+    },
+    {
+      "path": "tests/test_offload/test_send_tensors.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "33d432749757e4c5a439c3ff3d875bb974eac90a",
+      "size": 1807,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/33d432749757e4c5a439c3ff3d875bb974eac90a"
+    },
+    {
+      "path": "tests/test_offload/test_subgraph_module.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1e9a056bcf04d6cb82eb51f341cd83b60ced9cf5",
+      "size": 6107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1e9a056bcf04d6cb82eb51f341cd83b60ced9cf5"
+    },
+    {
+      "path": "tests/test_offload/test_subgraph_stage.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "faa2e80127dcbe6e87ce6adf3da0285a7c290807",
+      "size": 3590,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/faa2e80127dcbe6e87ce6adf3da0285a7c290807"
+    },
+    {
+      "path": "tests/test_quantization",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "23df267d95bab5ddd25ad38ed7b73866e4f7b10c",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/23df267d95bab5ddd25ad38ed7b73866e4f7b10c"
+    },
+    {
+      "path": "tests/test_quantization/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "735a44b1df038ed54181e5e37fdae0b08dbe2d4f",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/735a44b1df038ed54181e5e37fdae0b08dbe2d4f"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "7908bcd0841b381bba0d73072e2d36e173d89b92",
+      "size": 1094,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/7908bcd0841b381bba0d73072e2d36e173d89b92"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_apply.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "20a1b492a6ccaf423408af791b878ba4cffef7eb",
+      "size": 23602,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/20a1b492a6ccaf423408af791b878ba4cffef7eb"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_dynamic_lifecycle.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dba6bb0d4299b4f2bb707de0cab2d313b46ef9f4",
+      "size": 3811,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/dba6bb0d4299b4f2bb707de0cab2d313b46ef9f4"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_enabled.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d405c0e95f76aeb9f382dd0e03b0c5c2b481541b",
+      "size": 1347,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d405c0e95f76aeb9f382dd0e03b0c5c2b481541b"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_forward.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5e5f8d2a1fb4a43839db7e91b45dc6e9990eb15b",
+      "size": 40664,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5e5f8d2a1fb4a43839db7e91b45dc6e9990eb15b"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_initialize.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "4a6f6bcf47d840ca4ae8537eece9559cb8cb5ab1",
+      "size": 12533,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/4a6f6bcf47d840ca4ae8537eece9559cb8cb5ab1"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_lifecycle.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "47d78d844521ca69a570db9ccfb9b606af6684b0",
+      "size": 4139,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/47d78d844521ca69a570db9ccfb9b606af6684b0"
+    },
+    {
+      "path": "tests/test_quantization/lifecycle/test_static_lifecycle.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dfdf6e3e3e6b667677acd8228874535b08ce06ee",
+      "size": 13388,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/dfdf6e3e3e6b667677acd8228874535b08ce06ee"
+    },
+    {
+      "path": "tests/test_quantization/test_configs",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "6836e7006ec8aa1af6c5d0beceddcfb71dcff4ea",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/6836e7006ec8aa1af6c5d0beceddcfb71dcff4ea"
+    },
+    {
+      "path": "tests/test_quantization/test_configs/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/test_quantization/test_configs/test_bit_depths.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "966d2ef23cc2b3edf65fc71d304414eb73f315e1",
+      "size": 5636,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/966d2ef23cc2b3edf65fc71d304414eb73f315e1"
+    },
+    {
+      "path": "tests/test_quantization/test_configs/test_compression_format.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "129c15e5f6113bd8a7c9085a430332febb710649",
+      "size": 3945,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/129c15e5f6113bd8a7c9085a430332febb710649"
+    },
+    {
+      "path": "tests/test_quantization/test_configs/test_strategies.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ce9f7be615f60c2588beeeba53d6369b0eb47636",
+      "size": 3149,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ce9f7be615f60c2588beeeba53d6369b0eb47636"
+    },
+    {
+      "path": "tests/test_quantization/test_quant_args.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a2025c491a0db9c7fdccb77040a844e8032d7a58",
+      "size": 8489,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a2025c491a0db9c7fdccb77040a844e8032d7a58"
+    },
+    {
+      "path": "tests/test_quantization/test_quant_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d7bba0059b8f98b94e3e7a902a4761476539c048",
+      "size": 8753,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d7bba0059b8f98b94e3e7a902a4761476539c048"
+    },
+    {
+      "path": "tests/test_quantization/test_quant_metadata.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "df7b45ceb42e2e754b899cbf149bf912bdf4b6ba",
+      "size": 1581,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/df7b45ceb42e2e754b899cbf149bf912bdf4b6ba"
+    },
+    {
+      "path": "tests/test_quantization/test_quant_scheme.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "9dff932572cb429a0d1b14c943ad0136041477bc",
+      "size": 3878,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/9dff932572cb429a0d1b14c943ad0136041477bc"
+    },
+    {
+      "path": "tests/test_quantization/test_utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "b858b8b2b11dc0c113bc8059eceba771854d5d19",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/b858b8b2b11dc0c113bc8059eceba771854d5d19"
+    },
+    {
+      "path": "tests/test_quantization/test_utils/test_fp4_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "8786b7d644df9ff37756cf328c7781b842e42ac0",
+      "size": 7159,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/8786b7d644df9ff37756cf328c7781b842e42ac0"
+    },
+    {
+      "path": "tests/test_quantization/test_utils/test_fp6_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2f519ed03292ed04d16e8953a2cfcf1a4711817e",
+      "size": 2310,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2f519ed03292ed04d16e8953a2cfcf1a4711817e"
+    },
+    {
+      "path": "tests/test_quantization/test_utils/test_helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "2978aaca79fca3fd541e7f85c2ba0b7b0afc8b80",
+      "size": 5951,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2978aaca79fca3fd541e7f85c2ba0b7b0afc8b80"
+    },
+    {
+      "path": "tests/test_quantization/test_utils/test_mxfp4_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "19ace801006ce742a1371f5dcaf90bcc82d171f8",
+      "size": 3074,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/19ace801006ce742a1371f5dcaf90bcc82d171f8"
+    },
+    {
+      "path": "tests/test_quantization/test_utils/test_mxfp8_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "5002f9b0305167ef152524a69d5d5e4b76fedd71",
+      "size": 3182,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/5002f9b0305167ef152524a69d5d5e4b76fedd71"
+    },
+    {
+      "path": "tests/test_tools",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "ce325237881d689315e357e15f98c236142bb85f",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/ce325237881d689315e357e15f98c236142bb85f"
+    },
+    {
+      "path": "tests/test_tools/README.md",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a951af5f7a56e0ecb75bf36136a9cb7ee90aa037",
+      "size": 163,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a951af5f7a56e0ecb75bf36136a9cb7ee90aa037"
+    },
+    {
+      "path": "tests/test_tools/test_lint_cuda.py",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "2d45e4d5e8014819c1c8c4c63b1dea455e57ac58",
+      "size": 7962,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/2d45e4d5e8014819c1c8c4c63b1dea455e57ac58"
+    },
+    {
+      "path": "tests/test_transform",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "124ed5ea5d681f427dae7106578675a7de6852fd",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/124ed5ea5d681f427dae7106578675a7de6852fd"
+    },
+    {
+      "path": "tests/test_transform/conftest.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "61f1dc50d8d9d969329690ceaef2b9d85591d2bb",
+      "size": 4735,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/61f1dc50d8d9d969329690ceaef2b9d85591d2bb"
+    },
+    {
+      "path": "tests/test_transform/factory",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "bd2d1ca89d652f62d449019fe66f74b16cbe1038",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/bd2d1ca89d652f62d449019fe66f74b16cbe1038"
+    },
+    {
+      "path": "tests/test_transform/factory/test_correctness.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "ca875c0e972b4f9e1716575471c47136651e3710",
+      "size": 11698,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/ca875c0e972b4f9e1716575471c47136651e3710"
+    },
+    {
+      "path": "tests/test_transform/factory/test_memory.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "dbb127ffe152ad0df6a74a96b716defaa9c05710",
+      "size": 2122,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/dbb127ffe152ad0df6a74a96b716defaa9c05710"
+    },
+    {
+      "path": "tests/test_transform/factory/test_serialization.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "d120d5eb22110c7f0d6cce631f59d5b4082a98ba",
+      "size": 2708,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/d120d5eb22110c7f0d6cce631f59d5b4082a98ba"
+    },
+    {
+      "path": "tests/test_transform/test_transform_args.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "64871364d0c2cb250a6cd34045d2058d9b27e614",
+      "size": 1088,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/64871364d0c2cb250a6cd34045d2058d9b27e614"
+    },
+    {
+      "path": "tests/test_transform/test_transform_config.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "52dcf4e90f3771f9899bd9a47e28007cb1a3ea02",
+      "size": 1537,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/52dcf4e90f3771f9899bd9a47e28007cb1a3ea02"
+    },
+    {
+      "path": "tests/test_transform/test_transform_scheme.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "b87d2f58b1bb94ebbe6b48204b0eeb81e971c00d",
+      "size": 1811,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/b87d2f58b1bb94ebbe6b48204b0eeb81e971c00d"
+    },
+    {
+      "path": "tests/test_transform/utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "06f7458f7f53c88613952a6a550385ed96443d9e",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/06f7458f7f53c88613952a6a550385ed96443d9e"
+    },
+    {
+      "path": "tests/test_transform/utils/test_hadamard.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "56668bdb188d7952b626ce456060b3fce2767313",
+      "size": 2299,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/56668bdb188d7952b626ce456060b3fce2767313"
+    },
+    {
+      "path": "tests/test_utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "154d4ae80052bdda3a470b3ebbf4adcac199b252",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/154d4ae80052bdda3a470b3ebbf4adcac199b252"
+    },
+    {
+      "path": "tests/test_utils/__init__.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "208f01a7cb5ee04c88d276fec2082cd4e830884b",
+      "size": 107,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/208f01a7cb5ee04c88d276fec2082cd4e830884b"
+    },
+    {
+      "path": "tests/test_utils/test_helpers.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e85ffa5133cf9e67f2cce97c90a4f0feeb1f9617",
+      "size": 2074,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e85ffa5133cf9e67f2cce97c90a4f0feeb1f9617"
+    },
+    {
+      "path": "tests/test_utils/test_impl_backend.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "452f5d515871fb1909f1a00efeb87bd410016333",
+      "size": 9065,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/452f5d515871fb1909f1a00efeb87bd410016333"
+    },
+    {
+      "path": "tests/test_utils/test_match.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "faec318db2147b297ea1323b85c484b479d5e795",
+      "size": 33259,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/faec318db2147b297ea1323b85c484b479d5e795"
+    },
+    {
+      "path": "tests/test_utils/test_safetensors_load.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "283a55f5298a51b2a8ce884973699e9199bfbf45",
+      "size": 2186,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/283a55f5298a51b2a8ce884973699e9199bfbf45"
+    },
+    {
+      "path": "tests/test_utils/test_save_mtp_tensors.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "704985dd8a406b05b92d3d874a976271e5eb5cd3",
+      "size": 10154,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/704985dd8a406b05b92d3d874a976271e5eb5cd3"
+    },
+    {
+      "path": "tests/test_utils/test_type.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "1850c48d08abbda377da7f5adeba9ab273d3b61b",
+      "size": 1933,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/1850c48d08abbda377da7f5adeba9ab273d3b61b"
+    },
+    {
+      "path": "tests/testing_utils.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "e374a992268d90a7186dd4df07be4ba08ff8c4d0",
+      "size": 5453,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/e374a992268d90a7186dd4df07be4ba08ff8c4d0"
+    },
+    {
+      "path": "tools",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "e532201c3cff7acd0b3a4688bc8ffe1499138a35",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/e532201c3cff7acd0b3a4688bc8ffe1499138a35"
+    },
+    {
+      "path": "tools/lint_cuda.py",
+      "mode": "100755",
+      "type": "blob",
+      "sha": "38737b10a79747694b2f6a89fbc5671fd4ab3bfa",
+      "size": 11907,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/38737b10a79747694b2f6a89fbc5671fd4ab3bfa"
+    },
+    {
+      "path": "utils",
+      "mode": "040000",
+      "type": "tree",
+      "sha": "49bdb65ef34c24a2a1a820cd8170f9edfaa5f8e3",
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/trees/49bdb65ef34c24a2a1a820cd8170f9edfaa5f8e3"
+    },
+    {
+      "path": "utils/copyright.py",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "a623c2b4c9683db5ef2f5a6e59e626eec6dcb5e9",
+      "size": 9580,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/a623c2b4c9683db5ef2f5a6e59e626eec6dcb5e9"
+    },
+    {
+      "path": "zensical.toml",
+      "mode": "100644",
+      "type": "blob",
+      "sha": "54582f8b774664bcee45b1c04c88532b7c718b1a",
+      "size": 4199,
+      "url": "https://api.github.com/repos/neuralmagic/compressed-tensors/git/blobs/54582f8b774664bcee45b1c04c88532b7c718b1a"
+    }
+  ],
+  "truncated": false
+}

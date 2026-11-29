@@ -1,0 +1,16 @@
+BF16 0.0 
+Q8_0 0.0 
+UD-IQ1_M 0.0 
+UD-IQ1_S 0.0 
+UD-IQ2_M 0.0 
+UD-IQ3_XXS 0.0 
+UD-IQ4_XS 0.0 
+UD-Q2_K_XL 0.0 
+UD-Q3_K_XL 0.0 
+UD-Q4_K_XL 0.0 
+UD-Q5_K_XL 0.0 
+UD-Q6_K_XL 0.0 
+.gitattributes 0.0 GiB
+LICENSE 0.0 GiB
+README.md 0.0 GiB
+imatrix_unsloth.gguf_file 1.1 GiB
