@@ -1027,26 +1027,6 @@ __global__ void __launch_bounds__(128) k_quant8_pf(const __half* X, int8_t* Q8, 
     Q8[(uint64_t)t * k + g * 128 + tid] = (int8_t)__float2int_rn(v * (127.0f / amax));
 }
 
-// prefill NPU 用: int8 qx8 -> u8 池 (q^0x80 = q+128) + per-(token,组) aux {sx, tt=-8*Σq*sx, nc2=-128*sx}; grid (48, T)
-__global__ void __launch_bounds__(128) k_xaux_pf(const int8_t* Q8, const float* SX, uint8_t* XU, float* XA) {
-    int t = blockIdx.y, g = blockIdx.x, tid = threadIdx.x;
-    __shared__ int red[4];
-    int8_t q = Q8[(uint64_t)t * 6144 + g * 128 + tid];
-    XU[(uint64_t)t * 6144 + g * 128 + tid] = (uint8_t)(q ^ 0x80);
-    int s = q;
-    for (int o = 16; o > 0; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
-    if ((tid & 31) == 0) red[tid >> 5] = s;
-    __syncthreads();
-    if (tid == 0) {
-        float sx = SX[(uint64_t)t * 48 + g];
-        float sq = (float)(red[0] + red[1] + red[2] + red[3]); // = Sx (Σxu - 16384)
-        float* xa = XA + (uint64_t)t * 144;
-        xa[g] = sx;
-        xa[48 + g] = sq * -8.0f * sx; // 运算顺序与 decode qx8 一致
-        xa[96 + g] = -128.0f * sx;
-    }
-}
-
 // 驻留专家批量包装 (z = token, 表/缓冲按 token 偏移)
 __global__ void __launch_bounds__(128) k_res_gu_pf(const uint8_t* res, const uint8_t* TAB, const int8_t* Q8, const float* SX, int k, float* G8, float* U8) {
     int t = blockIdx.z;

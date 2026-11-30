@@ -57,15 +57,14 @@ CUfunction F_attn_mrg;
 // ---- prefill chunk (批量 T<=256) ----
 const int PF_T = 1024, PF_TB = 16; // chunk 大小 (与 npu.h/kernels_glm_npu.cpp 的 PF_T 一致) / topk 子批 query 数
 CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qlat_pf, F_attn_pf, F_uv_pf, F_f32w_pf, F_quant8_pf;
-CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf, F_xaux_pf;
+CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf;
 CUdeviceptr P_x = 0, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_olat = 0, P_att = 0, P_aout = 0;
 CUdeviceptr P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_ynpu = 0, P_gate = 0;
 CUdeviceptr P_ikraw = 0, P_iqraw = 0, P_iqh = 0, P_iw32 = 0, P_sel = 0, P_sc = 0, P_hist = 0, P_st = 0, P_cnt = 0, P_off = 0;
 CUdeviceptr P_pos = 0, P_toks = 0, P_xq8 = 0, P_xsx = 0, P_rg = 0, P_ru = 0, P_rh8 = 0, P_rhs = 0, P_restab_d = 0;
 uint8_t* P_restab_h = nullptr; // 映射 pinned [PF_T][128] (与 decode restab 同格式)
 float* P_gate_h = nullptr; // d2h 目标 (pinned)
-CUdeviceptr P_xu8 = 0, P_xaux = 0; // NPU W4A8 广播源: u8 池 [T][6144] + aux [T][3][48] f32
-uint8_t* P_xu8_h = nullptr;
+uint8_t* P_xu8_h = nullptr; // NPU W4A8 广播源 pinned: i8 池 [T][6144] (= P_xq8 原值) + sx [T][48] f32 (= P_xsx)
 float* P_xaux_h = nullptr;
 float* P_ynpu_h = nullptr; // [T][D] f32 (pinned, 8 芯归约结果)
 uint8_t* P_meta_h = nullptr; // NPU meta blob [etab|tix|wrt]
@@ -111,6 +110,10 @@ inline void pi(int i, double& tp) { if (G_prof_lv < 4 || G_capturing) return; Cu
 inline void pa(int i, double& tp) { if (G_prof_lv < 2 || G_capturing) return; Cu::sync(); double n = now_s(); G_pa[i] += n - tp; tp = n; }
 inline void p3(int i, double& tp) { if (G_prof_lv < 3 || G_capturing) return; Cu::sync(); double n = now_s(); G_p3[i] += n - tp; tp = n; }
 inline double pf() { return G_prof_on ? now_s() : 0; }
+double G_pp[8] = {}; // prefill 相位累计秒: 0 gpu前段(attn+gate+quant) 1 d2h 2 cpu路由 3 等npu 4 归约 5 投影+rope 6 indexer+topk 7 attn核+o
+int G_pp_n = 0; // 计入的 MoE 层数
+inline void ppf(int i, double& tp) { Cu::sync(); double n = now_s(); G_pp[i] += n - tp; tp = n; } // GPU 相位 (同步后计时), 调用处判 G_prof_lv
+inline void ppc(int i, double& tp) { double n = now_s(); G_pp[i] += n - tp; tp = n; } // CPU 相位 (不打断 GPU/NPU 并行)
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); } // NOLINT
 
 uint64_t file_size(const string& p) {
@@ -468,6 +471,7 @@ void prefill_chunk(const int* toks, int T) {
     Cu::launch(F_embed_pf, 48, T, 256, G_embed, P_toks, P_x, D);
     unsigned gT = (unsigned)((T + 63) / 64);
     for (int L = 0; L < N_LAYER; L++) {
+        double tp = G_prof_lv ? now_s() : 0, tp2 = tp;
         CUdeviceptr base = G_attn + ATTN_L * L;
         CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
         CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM;
@@ -478,6 +482,7 @@ void prefill_chunk(const int* toks, int T) {
         Cu::launch(F_norm_only_pf, T, 1, 1024, P_qa, norms_l + (uint64_t)(D + D) * 4, P_qah, Q_LORA, EPS_SUB);
         Cu::launch(F_gemm_q4k, gT, 16384 / 64, 128, base + OFF_QB, RB_QL, Q_LORA, 16384, P_qah, T, P_q);
         Cu::launch(F_rope_pf, 18, T, 128, P_q, P_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, P_pos, EPS_SUB);
+        if (G_prof_lv >= 2) ppf(5, tp2); // 投影+rope
         if (G_idx_own[L] >= 0) { // indexer: k 入缓存 + (需要时) 每 query 的 top-2048
             int s = G_idx_own[L];
             CUdeviceptr kc = G_idxc + (uint64_t)s * G_ctx * IDX_HD;
@@ -504,11 +509,13 @@ void prefill_chunk(const int* toks, int T) {
                 }
             }
         }
+        if (G_prof_lv >= 2) ppf(6, tp2); // indexer+topk
         Cu::launch(F_qlat_pf, N_HEAD * KV_LORA / 8, T, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, P_q, P_qc);
         Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, P_pos, SCALE, P_sel, P_olat);
         Cu::launch(F_uv_pf, 256 / 4, N_HEAD, 128, base + OFF_KVB, RB_KVL, P_olat, P_att, T);
         Cu::launch(F_gemm_q4k, gT, D / 64, 128, base + OFF_O, RB_ATT, 16384, D, P_att, T, P_aout);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_aout, T * D);
+        if (G_prof_lv >= 2) ppf(7, tp2); // attn 核+uv+o
         Cu::launch(F_addnorm_pf, T, 1, 1024, P_x, (CUdeviceptr)0, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, P_xh2, D, EPS_LN);
         if (L < N_DENSE) {
             CUdeviceptr b = G_dense + DENSE_L * L;
@@ -521,11 +528,12 @@ void prefill_chunk(const int* toks, int T) {
         }
         int m = L - N_DENSE;
         Cu::launch(F_f32w_pf, N_EXP / 4, T, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, P_xh2, P_gate);
-        Cu::launch(F_quant8_pf, D / 128, T, 128, P_xh2, P_xq8, P_xsx, D); // W4A8: x 量化 (GPU/NPU 同一份)
-        Cu::launch(F_xaux_pf, D / 128, T, 128, P_xq8, P_xsx, P_xu8, P_xaux);
+        Cu::launch(F_quant8_pf, D / 128, T, 128, P_xh2, P_xq8, P_xsx, D); // W4A8: x 量化 (GPU/NPU 同一份, NPU 直用 i8 原值)
+        if (G_prof_lv) ppf(0, tp); // gpu 前段 (attn+gate+quant, 含上层 moe 尾巴)
         Cu::d2h(P_gate_h, P_gate, (uint64_t)T * N_EXP * 4); // 同步点: 路由分数 + NPU 广播数据下行
-        Cu::d2h(P_xu8_h, P_xu8, (uint64_t)T * D);
-        Cu::d2h(P_xaux_h, P_xaux, (uint64_t)T * 144 * 4);
+        Cu::d2h(P_xu8_h, P_xq8, (uint64_t)T * D);
+        Cu::d2h(P_xaux_h, P_xsx, (uint64_t)T * 48 * 4);
+        if (G_prof_lv) ppc(1, tp);
         const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
         int ecnt[244] = {};
         {
@@ -573,7 +581,7 @@ void prefill_chunk(const int* toks, int T) {
                 hoff[e] = (int32_t)cur;
                 for (int m0 = 0; m0 < ecnt[e]; m0 += 64) {
                     int mc = ecnt[e] - m0 < 64 ? ecnt[e] - m0 : 64;
-                    cur += (uint32_t)((mc + 15) / 16) * 4096 + 3 * 512;
+                    cur += (uint32_t)((mc + 15) / 16) * 4096 + 512;
                 }
             }
             if (cur > (8u << 20)) { fprintf(stderr, "❌ hp 池溢出 %u\n", cur); _Exit(1); }
@@ -585,6 +593,7 @@ void prefill_chunk(const int* toks, int T) {
                 tix[ewr[e]] = t;
                 wrt[ewr[e]++] = s_w8[t][i];
             }
+        if (G_prof_lv) ppc(2, tp); // cpu 路由+meta
         CUdeviceptr b = G_shared + SHARED_L * m; // GPU 侧共享专家 + 驻留专家 (与 NPU 并行)
         Cu::launch(F_gemm_q4k, gT, FF_EXP / 64, 128, b, RB_D, D, FF_EXP, P_xh2, T, P_g);
         Cu::launch(F_gemm_q4k, gT, FF_EXP / 64, 128, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, P_xh2, T, P_u);
@@ -594,6 +603,7 @@ void prefill_chunk(const int* toks, int T) {
         Cu::launch3(F_ressq_pf, FF_EXP / 128, 8, (unsigned)T, 128, P_restab_d, P_rg, P_ru, P_rh8, P_rhs);
         Cu::launch3(F_resdn_pf, (D + 3) / 4, 1, (unsigned)T, 128, G_resident, P_restab_d, P_rh8, P_rhs, P_fout);
         Npu::pf_layer(m, T, P_xu8_h, P_xaux_h, P_meta_h); // 阻塞等 8 芯 (GPU 共享/驻留与之并行)
+        if (G_prof_lv) ppc(3, tp); // 等 npu (GPU moe 并行跑, 不 sync)
         {
             const int NTH = 8; // 8 芯 partial AVX 归约多线程 (T=1024 时 200MB 读)
             vector<std::thread> ths;
@@ -610,6 +620,7 @@ void prefill_chunk(const int* toks, int T) {
         Cu::h2d(P_ynpu, P_ynpu_h, (uint64_t)T * D * 4);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_fout, T * D);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_ynpu, T * D);
+        if (G_prof_lv) { ppc(4, tp); G_pp_n++; } // 归约+回传
     }
     Cu::sync();
     G_pos += T;
@@ -684,7 +695,6 @@ void glm_init(const char* dir, int gpu) {
     F_tkc_pf = Cu::func("k_tk_cnt_pf");
     F_tks_pf = Cu::func("k_tk_scan_pf");
     F_tkw_pf = Cu::func("k_tk_write_pf");
-    F_xaux_pf = Cu::func("k_xaux_pf");
     F_add_extra = Cu::func("k_add");
     F_quant8 = Cu::func("k_quant8");
     F_w4a8 = Cu::func("k_gemv_w4a8");
@@ -779,10 +789,8 @@ void glm_init(const char* dir, int gpu) {
         memset(P_restab_h, 0, (uint64_t)PF_T * 128);
         P_restab_d = Cu::devptr(P_restab_h);
         P_gate_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * N_EXP * 4);
-        P_xu8 = Cu::alloc((uint64_t)PF_T * D);
-        P_xaux = Cu::alloc((uint64_t)PF_T * 144 * 4);
         P_xu8_h = (uint8_t*)Cu::alloc_pinned((uint64_t)PF_T * D);
-        P_xaux_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * 144 * 4);
+        P_xaux_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * 48 * 4);
         P_ynpu_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * D * 4);
         P_meta_h = (uint8_t*)calloc(Npu::PF_META_B, 1); // 含 hoff 段 (248 补齐), calloc 保证补齐区为 0
     }
@@ -887,6 +895,19 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
         fprintf(stderr, "\rℹ️ prefill %d/%d (%.1f tok/s)", c0 + T, n, (c0 + T) / (now_s() - t0));
     }
     fprintf(stderr, "\n");
+    if (G_prof_lv && G_pp_n) {
+        double s = 1e3 / G_pp_n; // 每 MoE 层均值 ms
+        fprintf(stderr, "ℹ️ prefill prof(每MoE层 ms): gpu前段 %.2f d2h %.2f 路由 %.2f 等npu %.2f 归约+回传 %.2f\n", G_pp[0] * s, G_pp[1] * s, G_pp[2] * s, G_pp[3] * s, G_pp[4] * s);
+        if (Npu::G_pf_tn) {
+            double sn = 1e3 / Npu::G_pf_tn;
+            for (int c = 0; c < Npu::NCHIP; c += 7) fprintf(stderr, "ℹ️ pf 芯%d(每层 ms): 上传 %.2f 发射 %.2f 等kernel %.2f y回读 %.2f\n", c, Npu::G_pf_t[c][0] * sn, Npu::G_pf_t[c][1] * sn, Npu::G_pf_t[c][2] * sn, Npu::G_pf_t[c][3] * sn);
+            memset(Npu::G_pf_t, 0, sizeof(Npu::G_pf_t));
+            Npu::G_pf_tn = 0;
+        }
+        if (G_prof_lv >= 2) fprintf(stderr, "ℹ️ gpu前段细分(ms): 投影+rope %.2f indexer+topk %.2f attn核+o %.2f gate+quant %.2f\n", G_pp[5] * s, G_pp[6] * s, G_pp[7] * s, (G_pp[0] - G_pp[5] - G_pp[6] - G_pp[7]) * s);
+        memset(G_pp, 0, sizeof(G_pp));
+        G_pp_n = 0;
+    }
     if (!out_logits) return;
     CUdeviceptr model_norm = G_norms + (uint64_t)NORM_F * 4 * N_LAYER;
     Cu::launch(F_add_norm, 1, 1, 1024, P_x + (uint64_t)(lastT - 1) * D * 4, (CUdeviceptr)0, (CUdeviceptr)0, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
@@ -1053,7 +1074,7 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
     fprintf(stderr, "\n");
 }
 
-// prefill chunk FFN 单芯同步调试 (W4A8): xu8 [T][6144] (q+128), aux [T][3][48] f32, etab [244][2] i32 {m, tok_off}, tix/wrt 定长 (PF_T*8+8); y_out [T][6144] f32 (本芯 partial)
+// prefill chunk FFN 单芯同步调试 (W4A8): xu8 [T][6144] (i8 原值), aux [T][48] f32 (sx), etab [244][2] i32 {m, tok_off}, tix/wrt 定长 (PF_T*8+8); y_out [T][6144] f32 (本芯 partial)
 void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const float* aux, const int* etab, const int* tix, const float* wrt, float* y_out) {
     Npu::chip_bind(chip);
     Npu::Chip& ch = Npu::G_chips[chip];
@@ -1067,11 +1088,26 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const floa
         hoff[e] = (int32_t)cur;
         for (int m0 = 0; m0 < etab[e * 2]; m0 += 64) {
             int mc = etab[e * 2] - m0 < 64 ? etab[e * 2] - m0 : 64;
-            cur += (uint32_t)((mc + 15) / 16) * 4096 + 3 * 512;
+            cur += (uint32_t)((mc + 15) / 16) * 4096 + 512;
         }
     }
     Npu::pf_upload(chip, xu8, aux, T, meta.data());
     ch.seq++;
+    if (getenv("GLM_PF_TIME")) { // gu/down 分段计时 (dbg 专用)
+        char* mp = (char*)ch.d_pfmeta;
+        char* tixp = mp + 244 * 2 * 4;
+        char* wrtp = tixp + (Npu::PF_T * 8 + 8) * 4;
+        char* hoffp = wrtp + (Npu::PF_T * 8 + 8) * 4;
+        double t0 = now_s();
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, mp, hoffp, tixp, wrtp, ch.d_pfx, ch.d_pfxa, ch.d_pfscr, ch.d_pfhp, moe_idx, T, ch.d_flag, 0, 0), "pf_gu");
+        Npu::ck(aclrtSynchronizeStream(ch.st), "gu sync");
+        double t1 = now_s();
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, mp, hoffp, tixp, ch.d_pfhp, ch.d_pfout, moe_idx, T, ch.d_flag, 0, ch.seq), "pf_down");
+        Npu::ck(aclrtSynchronizeStream(ch.st), "down sync");
+        fprintf(stderr, "ℹ️ pf 分段: gu %.2fms, down %.2fms\n", (t1 - t0) * 1e3, (now_s() - t1) * 1e3);
+        Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");
+        return;
+    }
     Npu::pf_run_layer(chip, moe_idx, T, ch.seq);
     Npu::ck(aclrtSynchronizeStream(ch.st), "pf dbg sync");
     Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");

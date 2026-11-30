@@ -114,7 +114,7 @@ void ck(aclError r, const char* what) {
 const int PF_T = 1024;
 const uint64_t PF_XP = 48ull * 4 * 2048, PF_YG = 64ull * 512 * 4;
 const uint64_t PF_SCR = PF_XP + PF_YG;
-const uint64_t PF_AUX_B = (uint64_t)PF_T * 144 * 4; // [T][3][48] f32
+const uint64_t PF_AUX_B = (uint64_t)PF_T * 48 * 4; // [T][48] f32 (sx)
 const uint64_t PF_META_B = 244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2 + 248 * 4; // etab + tix + wrt + hoff (hp 池各专家起始偏移, 补到 248 个凑 32B 整倍数供 DataCopy)
 
 struct Chip {
@@ -255,10 +255,10 @@ void upload_ring(int c, int m, const int* slots, const float* wv, const uint8_t*
 void pf_upload(int c, const uint8_t* xu8, const float* aux, int T, const uint8_t* meta) {
     Chip& ch = G_chips[c];
     memcpy(ch.pf_pin, xu8, (uint64_t)T * D_);
-    memcpy(ch.pf_pin + (uint64_t)PF_T * D_, aux, (uint64_t)T * 144 * 4);
+    memcpy(ch.pf_pin + (uint64_t)PF_T * D_, aux, (uint64_t)T * 48 * 4);
     memcpy(ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, meta, PF_META_B);
     ck(aclrtMemcpy(ch.d_pfx, (uint64_t)T * D_, ch.pf_pin, (uint64_t)T * D_, ACL_MEMCPY_HOST_TO_DEVICE), "pf x");
-    ck(aclrtMemcpy(ch.d_pfxa, (uint64_t)T * 144 * 4, ch.pf_pin + (uint64_t)PF_T * D_, (uint64_t)T * 144 * 4, ACL_MEMCPY_HOST_TO_DEVICE), "pf aux");
+    ck(aclrtMemcpy(ch.d_pfxa, (uint64_t)T * 48 * 4, ch.pf_pin + (uint64_t)PF_T * D_, (uint64_t)T * 48 * 4, ACL_MEMCPY_HOST_TO_DEVICE), "pf aux");
     ck(aclrtMemcpy(ch.d_pfmeta, PF_META_B, ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, PF_META_B, ACL_MEMCPY_HOST_TO_DEVICE), "pf meta");
 }
 
@@ -320,6 +320,10 @@ const uint8_t* G_pfl_x = nullptr;
 const float* G_pfl_aux = nullptr;
 const uint8_t* G_pfl_meta = nullptr;
 
+double G_pf_t[8][4] = {}; // 每芯相位累计秒: 0 upload 1 launch 2 poll 3 y d2h (GLM_PROF 用)
+int G_pf_tn = 0;
+double pf_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 void pf_worker(int c) {
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "pf ctx");
     uint64_t seen = 0;
@@ -328,11 +332,18 @@ void pf_worker(int c) {
         if (g == seen) { std::this_thread::yield(); continue; }
         seen = g;
         Chip& ch = G_chips[c];
+        double t0 = pf_now();
         pf_upload(c, G_pfl_x, G_pfl_aux, G_pfl_T, G_pfl_meta);
+        double t1 = pf_now();
         ch.seq++;
         pf_run_layer(c, G_pfl_layer, G_pfl_T, ch.seq);
+        double t2 = pf_now();
         while (!poll_done(c, ch.seq)) {}
+        double t3 = pf_now();
         ck(aclrtMemcpy(ch.pfy_pin, (uint64_t)G_pfl_T * D_ * 4, ch.d_pfout, (uint64_t)G_pfl_T * D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf y d2h");
+        double t4 = pf_now();
+        G_pf_t[c][0] += t1 - t0; G_pf_t[c][1] += t2 - t1; G_pf_t[c][2] += t3 - t2; G_pf_t[c][3] += t4 - t3;
+        if (c == 0) G_pf_tn++;
         G_pfl_done.fetch_add(1, std::memory_order_release);
     }
 }
