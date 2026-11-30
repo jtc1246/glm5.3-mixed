@@ -43,7 +43,7 @@
 
 量化后权重总大小 **396.9GB** (fp8 原生 753GB 的 53%)。
 
-### 模型来源 (2026-11-29 HF 调研, 原始材料 hf_*.json / *_readme.md / *_config.json)
+### 模型来源 (2026-11-29 HF 调研; 原始材料 research/ 目录已清理, 结论全部在本节, 需要时从 git 历史找回)
 
 **首选: bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (396GB, 240 分片)** — 唯一一个"注意力也压到 int4"且有实测的版本, 同时满足零本地重量化 + GPTQ 校准 + 单流带宽目标:
 - 从 BF16 母版全 Hessian GPTQ (786K token 真实 agent/代码/长文档语料, 每个路由专家用自己接到的 token 算 Hessian); **路由专家 + 注意力 (q_a/q_b/kv_a/kv_b/o 全 78 层) + 共享专家 + dense + lm_head 全部 int4 sym g128 bf16 scale**, compressed-tensors pack-quantized (stock vLLM ≥0.28 可加载, repack 管线同 RedHat Qwen); layer0/gate/indexer/norm/embed 保 bf16
@@ -173,6 +173,8 @@ decode PCIe 流量 ~13MB/token (ctx 无关), 共享 x16 上行完全无压力; �
 - **实现与实测见 §4.6 v11 (2026-11-30)**: chunk<=256 批量已落地, 实测 ~150-160 tok/s; 距上面预估区间的差距主要在 NPU V 管线反量化 (14ms/层/芯, 与 token 数无关) 未被 256 的 chunk 摊薄, T=1024 + 打分 mma 化后预计 250-300+ tok/s
 
 ## 7. 风险与 POC 顺序
+
+注: 本文引用的 tests/ 下 POC 微基准目录 (host_pin / npu_fanout / npu_gemm_var) 与开发期对照脚本已从仓库清理, 实测结论都已记录在本文, 需要复跑时从 git 历史找回。
 
 1. ✅ 已验证: 单进程 CUDA+ACL 共存、并发传输互不干扰; 4 卡带宽/仲裁模式 (层级均分, work-conserving)
 2. ✅ 已验证 (tests/npu_fanout): **多线程并发小 memcpy 不串行化** — 8 线程各对自己芯 4B 同步拷贝单次 5.9→7.9µs (+34%), 合计近线性; 真实周期: 扇出 8 芯 h2d 全完成 10.9µs / 收齐 d2h 11.1µs / 完整往返 21.5µs。汇合点单价从 30µs/hop 预算下修到 ~11-22µs+数据传输, 同步项 4.5ms 预算宽裕 (实际预计 2.5-3.5ms); o_proj TP break-even 恰压线, 维持骨架后再评

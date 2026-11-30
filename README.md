@@ -18,8 +18,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 - `docs/` — 设计文档: `allocation_and_quant.md` (分配/量化/KV/时间预算/实测进度), `local_format.md` (纯二进制权重布局规范)
 - `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `cu.h` + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
-- `tests/` — 测试与压测 (仓库内路径由脚本自推导, 任意目录可运行; 权重仍需在 models/glm53_local): 数值对照 (test_layer 逐层, test_idx/test_dsa DSA, test_npu_pf NPU prefill, test_lmq8/test_repack 格式), 一致性/端到端 (test_prefill 批量 vs 逐 token, test_needle* 大海捞针, cmp_run 改动前后 logits 对照), 压测 (bench_ctx/bench_prof 长 ctx, bench_npu 单芯链路); 子目录为硬件微基准: `host_pin` (pinned/zero-copy), `npu_fanout` (多芯并发小拷贝/拥塞延迟)
-- `research/` — 模型选型与格式调研的原始材料
+- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_repack (npu_packed 固化格式校验), cmp_run (改动前后 logits 对照工具), bench_ctx (各 ctx decode 压测), fp8_ref (e4m3 numpy 参考实现)
 - `vendor/` — gguf-py (官方 q4_K 解码) 与 compressed-tensors 解包参考; `llama.cpp/` 为浅 clone (不入库, 编译 libggml-base.so 供离线量化用: `git clone --depth 1 https://github.com/ggml-org/llama.cpp vendor/llama.cpp`)
 
 ## 权重
