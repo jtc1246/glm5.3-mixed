@@ -3,7 +3,7 @@ import ctypes, sys
 import numpy as np
 
 sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine')
+sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine/tests')
 import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType

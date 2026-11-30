@@ -16,7 +16,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 ## 目录
 
 - `docs/` — 设计文档: `allocation_and_quant.md` (分配/量化/KV/时间预算/实测进度), `local_format.md` (纯二进制权重布局规范)
-- `engine/` — 引擎: `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `npu/kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`; `test_*.py` 为数值对照测试
+- `engine/` — 引擎: `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `npu/kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`; `tests/` 为数值对照/端到端测试与 bench 脚本 (test_layer 逐层对照, test_idx/test_dsa DSA 对照, test_npu_pf NPU prefill 对照, test_prefill 批量/逐 token 一致性, test_needle* 大海捞针, cmp_run 改动前后 logits 对照, bench_ctx/bench_prof 长 ctx 压测)
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
 - `tests/` — 硬件微基准: `host_pin` (pinned/zero-copy), `npu_fanout` (多芯并发小拷贝/拥塞延迟)
 - `research/` — 模型选型与格式调研的原始材料

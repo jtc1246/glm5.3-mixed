@@ -160,7 +160,7 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 | **短 ctx 合计** | | | **~18-20 ms -> ~50-55 tok/s** |
 | 1M ctx 另加 | indexer 全历史扫描+打分 ~2.6ms (KV 全驻 GPU, gather=0) | — | **~21-23 ms -> ~44-48 tok/s** |
 
-注: GPU 在 FFN 段只用了 3.2/7.3ms, 有闲置 — 把更多专家挪到 GPU 收益很小 (NPU 每芯只降零点几 ms), 而 KV 预算每少 1GB ctx 上限就少 ~22k token, 所以 GPU 余量优先给 KV; attention 段若 kv_b 回退 FP8 多 ~0.5ms。
+注: 本节为设计期预算; DSA 落地后的实测见 §4.6 v10 (1M 实际 46.5ms, 差距主要是打分 kernel 未 mma 化)。GPU 在 FFN 段只用了 3.2/7.3ms, 有闲置 — 把更多专家挪到 GPU 收益很小 (NPU 每芯只降零点几 ms), 而 KV 预算每少 1GB ctx 上限就少 ~22k token, 所以 GPU 余量优先给 KV; attention 段若 kv_b 回退 FP8 多 ~0.5ms。
 
 **变体评估: 注意力权重 (12.87B) TP 并行 (用户提议)**。整段头并行被 MLA 结构堵死: KV 是全 64 头共享的一份 576 维 latent, 切头不切 KV, 每设备都要完整选中行 → KV 复制 9 份 (容量爆炸) 或每层广播 2048 行 x8 芯 (735MB/token, 25ms, 死)。能切的只有不碰 KV 的两端, 各加 2 个汇合点/层 (78x2x30µs=4.7ms): o_proj 行切省 1.8ms (3.3→1.5) 净亏 2.9; q_a/q_b 头切省 0.8 净亏 3.9; 注意力整体并行上限也就省 ~3ms, 付不起最少 4.7ms 的同步费 (FFN TP 赢是因为它并行的是 12GB 读数)。**但 o_proj TP 的 break-even hop 单价 ≈ 11.5µs, 与 v9 doorbell 实测 12.2µs 几乎重合** — 若 POC (铃嵌尾字/并发扇出) 把 8 芯汇合点压到 10µs 以下, o_proj TP 转为小赚 (~1ms), hop 单价实测后重评。单流下吃掉 attention 段的既定路线是 ≥2 错峰 micro-batch (attention 藏进另一批的 FFN, 零新增汇合点)。
 
@@ -170,6 +170,7 @@ decode PCIe 流量 ~13MB/token (ctx 无关), 共享 x16 上行完全无压力; �
 
 - 广播路径实测修正: 8 芯共享一条 x16 (28.8GB/s 合计, 无组播要发 8 份), 比调研期假设的 "每 4 芯 x8" 稍好 (28.8 vs 2x16=32 同级); h2d 与 d2h 全双工, 广播和回收可重叠
 - GPU 做归并卸载 (芯上回传头输出而不是 partial, 流量省 19 倍), prefill 预计 1000-3000 tok/s 区间, 细化留到骨架跑通后
+- **实现与实测见 §4.6 v11 (2026-11-30)**: chunk<=256 批量已落地, 实测 ~150-160 tok/s; 距上面预估区间的差距主要在 NPU V 管线反量化 (14ms/层/芯, 与 token 数无关) 未被 256 的 chunk 摊薄, T=1024 + 打分 mma 化后预计 250-300+ tok/s
 
 ## 7. 风险与 POC 顺序
 
@@ -177,7 +178,7 @@ decode PCIe 流量 ~13MB/token (ctx 无关), 共享 x16 上行完全无压力; �
 2. ✅ 已验证 (tests/npu_fanout): **多线程并发小 memcpy 不串行化** — 8 线程各对自己芯 4B 同步拷贝单次 5.9→7.9µs (+34%), 合计近线性; 真实周期: 扇出 8 芯 h2d 全完成 10.9µs / 收齐 d2h 11.1µs / 完整往返 21.5µs。汇合点单价从 30µs/hop 预算下修到 ~11-22µs+数据传输, 同步项 4.5ms 预算宽裕 (实际预计 2.5-3.5ms); o_proj TP break-even 恰压线, 维持骨架后再评
 3. ✅ 已验证 (tests/npu_fanout/probe): **拥塞下 4B 延迟有界无病态**。基线 p50 5.7-5.8µs / p99 ~7; 3 卡 d2h 打满上行时: 空闲卡 h2d 23.9 / d2h 16.7, 负载卡自己 h2d 23.9 / **d2h 42.5** (排自己大包后面, 最差); h2d 负载 (prefill 广播方向) 更温和: 空闲卡 h2d 16.7 / d2h 9.5; 全场 p99<47µs max<70µs。规律: 小拷贝的 数据或完成确认 要过打满的那个方向就排队 (+10-37µs)。含义: decode (PCIe 几乎空闲) doorbell 维持 5.8µs; prefill 期汇合点 ~10-24µs 可接受; 设计注意避免在正做同向大传输的卡上同步轮询 (或接受 ~40µs)
 4. **W4 专家误差抽查** (GPU 做, 逐层): gpustack 版已带 MSE clip + GPQA/NLL 评测, 压力不大, 但仍抽几层对我们的 repack+kernel 做端到端逐位/输出误差验证; kv_b 单独评
-5. **KV q8 精度验证**: fp8 e4m3 vs int8+per-token scale 二选一, 对 latent 576 维做重建误差 + 端到端 KL (1M 的前提, bf16 放不下没有退路, 必须过线)
+5. ✅ 已验证 (2026-11-30, v10): 选 **fp8 e4m3** (f32 直转单次舍入, 硬件 cvt 指令); 端到端 64 步贪心与 fp16 KV 基线逐字一致, KL 均值 7e-3, top1 100% — 过线; int8+per-token scale 备选未启用
 6. ✅ 已验证 (tests/host_pin): 22GB pinned+mapped 分配 3.2s 成功 (不受 ulimit -l 限制); GPU zero-copy 乱序 576B gather 23.5 GB/s, 每层 50µs, 最坏 3.9ms/期望 1.8ms 且可流水 — GPU 直拉定为正式方案, CPU gather 为备胎
 7. decode 骨架: 2 芯 x 真实切片尺寸跑真 kernel + doorbell + 层循环 + GPU 真维度 attention 段, 验收 ≤22ms/token 折算
 8. 磁盘: gpustack 下载 372.3GiB + repack 产物 ~397GB, 需 ~800GB 空闲盘 (免掉了 703.7GiB 原版)

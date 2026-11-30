@@ -2,7 +2,7 @@
 # 最后一步 ctx>2048 触发打分; numpy 用引擎导出的 k cache / q / w32 重算分数 (容差), 并从引擎分数精确复算 topk (逐元素一致)
 import ctypes, sys, time
 import numpy as np
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine')
+sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine/tests')
 import fp8_ref as fp8
 
 LOCAL = '/root/local_llm/models/glm53_local'
