@@ -1,8 +1,10 @@
 # 独立验证 repack_npu 输出: 按 W4A8 布局公式解包, 与 layer bin 直接解码对照 (nibble 精确, scale fp16 RNE, W2 公式)
+import os
 import numpy as np
 
-SRC = '/root/local_llm/models/glm53_local/npu_experts/layer_03.bin'
-OUT = '/root/local_llm/models/glm53_local/npu_packed'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+SRC = f'{MODELS}/glm53_local/npu_experts/layer_03.bin'
+OUT = f'{MODELS}/glm53_local/npu_packed'
 D, FFE, GPU_N = 6144, 2048, 12
 EXP_P, EXP_S = 6291456, 196608
 SEC, SSEC = 256 * EXP_P, 256 * EXP_S

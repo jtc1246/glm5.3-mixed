@@ -8,10 +8,11 @@ sys.path.insert(0, f'{ROOT}/vendor')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-LOCAL = '/root/local_llm/models/glm53_local'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+LOCAL = f'{MODELS}/glm53_local'
 VOCAB, D = 154880, 6144
 RB = D // 32 * 34
-lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_dbg_lmq8.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
 w = np.memmap(f'{LOCAL}/cuda/lm_head.fp16.bin', dtype=np.float16, mode='r', shape=(VOCAB, D))

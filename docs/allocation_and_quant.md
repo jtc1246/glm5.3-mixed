@@ -123,7 +123,7 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 - gate+up 堆叠 [512 行, k=6144]/专家/芯 (芯 c 取行 c*256..+256), down [6144 行, k=256] (列切 c*256..+256)
 - 布局: 复用 qwen repack.h pack_w8_16rows 原封不动 (Pollard nibble 本就是 q+8); 磁盘 npu_packed 格式固化为 gu 每核 64 行 NI=4 SP=24, down 每核 768 行 3 块 NI=16 SP=1 (**权重文件除改量化位数外绝对不再重写**)
 - **2026-11-30 kernel 侧 gu 改 NI=16** (k_gemm_w8gu2 每核独吞一个专家, 2 块 x256 行): NI=4 的小块 And/drain/mmad 发射开销把 gemm 压到 ~107GB/s, NI=16 实测 180GB/s (贴顺序理想 182)。磁盘不动, load_blob 加载时做 ni4→ni16 纯字节置换 (gu 段 2KB/128B/256B 粒度 memcpy, down 原样), 置换藏进读盘, init 仅 +1s; 以后 kernel 布局再变也只改置换函数
-- **离线 repack** (engine/repack_npu.cpp, 32 线程 12s/层): npu_packed/chip{0..7}.bin, 每芯每层 244 专家 x [gu 1720320B][down 860160B]; 独立 python 解码器 300 点抽查 + W2 公式全过 (test_repack.py)
+- **离线 repack** (src/repack_npu.cpp, 32 线程 12s/层): npu_packed/chip{0..7}.bin, 每芯每层 244 专家 x [gu 1720320B][down 860160B]; 独立 python 解码器 300 点抽查 + W2 公式全过 (test_repack.py)
 
 **芯上 dataflow (每层每芯)**: 收 qx8 量化的 x (k=6144, host/GPU 量化一次广播, GPU 与 NPU 喂同一份保证一致) → 8 个激活专家各一次 gu gemv (k_gemm_w8d n=512) → silu_mul + 乘路由权重 w_e 写入 h_all[e*256..] → **k_qx8(h_all, k=2048)** (解决单专家 h=256 不满足 %512 的问题) → **down 组合 gemv**: 每个 sp 恰好 = 一个专家的完整 down 切片 (k=256→SP=1), kernel 加 per-sp 指针表 (k_gemm_w8d 手术改: sp 基址查表), 一次 launch 算完 8 个专家的 partial y[6144] 之和 → 回传 host 归约。gate/up 同理可加 per-row-block 指针表合并 8 专家为一次 launch (选中专家动态)。
 **GPU 侧 12 驻留专家**: 同一 qx8 输入 (设备上量化后既喂 GPU kernel 又 d2h 广播), CUDA kernel 用 int8 点积 + 每 g128 组 i32 累加 x s_x s_w, 与 NPU 数值语义一致 (dp4a, 无性能损失); 命中 GPU 专家时本层 NPU 只算其余专家。

@@ -12,7 +12,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "../../qwen3.8_27b_reference/qwen_npu/repack.h"
+#include "../vendor/qwen_npu/repack.h" // 自 qwen3.8_27b_reference/qwen_npu 原样 vendor (310P W4A8 pack)
 
 using std::vector;
 
@@ -80,9 +80,11 @@ void pack_expert(const LayerBuf& lb, int e, int c, uint8_t* out) {
 
 int main(int argc, char** argv) {
     int n_layers = argc > 1 ? atoi(argv[1]) : N_MOE; // 可只打包前 n 层 (验证用)
-    const char* src_dir = "/root/local_llm/models/glm53_local/npu_experts";
-    const char* out_dir = "/root/local_llm/models/glm53_local/npu_packed";
-    char cmd[256];
+    const char* models = getenv("GLM_MODELS") ? getenv("GLM_MODELS") : "/root/local_llm/models"; // 权重根目录 (环境变量可覆盖)
+    char src_dir[512], out_dir[512];
+    snprintf(src_dir, sizeof(src_dir), "%s/glm53_local/npu_experts", models);
+    snprintf(out_dir, sizeof(out_dir), "%s/glm53_local/npu_packed", models);
+    char cmd[600];
     snprintf(cmd, sizeof(cmd), "mkdir -p %s", out_dir);
     if (system(cmd)) { fprintf(stderr, "❌ mkdir 失败\n"); return 1; }
     int ofd[NCHIP];

@@ -1,7 +1,7 @@
 # GLM-5.3 显存分配与量化方案计算器: 读取 tensors.json (safetensors 头部统计), 按量化方案算出各设备预算与 decode 读数
 import json, re, sys
 
-TENSORS_JSON = sys.argv[1] if len(sys.argv) > 1 else '/root/local_llm/glm53_research/tensors.json'
+TENSORS_JSON = sys.argv[1] if len(sys.argv) > 1 else sys.exit('用法: alloc_calc.py <tensors.json (调研期 safetensors 头部统计)>')
 GB = 1e9
 
 def classify(name):  # 返回类别名

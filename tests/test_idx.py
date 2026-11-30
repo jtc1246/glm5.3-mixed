@@ -10,7 +10,8 @@ import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-LOCAL = '/root/local_llm/models/glm53_local'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+LOCAL = f'{MODELS}/glm53_local'
 D, QL, NH_I, HD_I = 6144, 2048, 32, 128
 B_WK, B_WKS, B_WQ, B_WQS, B_WP, B_LN = 128 * 6144, 192, 4096 * 2048, 2048, 32 * 6144 * 4, 512
 LAYER_B = B_WK + B_WKS + B_WQ + B_WQS + B_WP + 2 * B_LN
@@ -48,7 +49,7 @@ def dq_attn(L, off, n, k):
     raw = np.frombuffer(f.read(n * rb(k)), dtype=np.uint8).reshape(n, rb(k))
     return gq.dequantize(raw, GGMLQuantizationType.Q4_K).reshape(n, k)
 
-lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 # 1. fp8 codec: GPU 转换 vs numpy 模拟, 必须逐字节一致
 rng = np.random.default_rng(7)

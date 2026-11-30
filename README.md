@@ -16,7 +16,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 ## 目录
 
 - `docs/` — 设计文档: `allocation_and_quant.md` (分配/量化/KV/时间预算/实测进度), `local_format.md` (纯二进制权重布局规范)
-- `engine/` — 引擎: `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `npu/kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
+- `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `cu.h` + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
 - `tests/` — 测试与压测 (仓库内路径由脚本自推导, 任意目录可运行; 权重仍需在 models/glm53_local): 数值对照 (test_layer 逐层, test_idx/test_dsa DSA, test_npu_pf NPU prefill, test_lmq8/test_repack 格式), 一致性/端到端 (test_prefill 批量 vs 逐 token, test_needle* 大海捞针, cmp_run 改动前后 logits 对照), 压测 (bench_ctx/bench_prof 长 ctx, bench_npu 单芯链路); 子目录为硬件微基准: `host_pin` (pinned/zero-copy), `npu_fanout` (多芯并发小拷贝/拥塞延迟)
 - `research/` — 模型选型与格式调研的原始材料
@@ -24,7 +24,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 ## 权重
 
-权重不在本仓库, 位于 `/root/local_llm/models/`:
+权重不在本仓库, 默认位于 `/root/local_llm/models/` (所有脚本/工具可用环境变量 `GLM_MODELS` 改权重根目录):
 
 - `glm53_local/` — 引擎实际读取的纯二进制 (布局见 docs/local_format.md): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB) + `npu_packed/` 8 芯 W4A8 包 (378GB)
 - 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
@@ -32,5 +32,5 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 ## 构建
 
 ```bash
-cd engine && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++
+cd src && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++
 ```

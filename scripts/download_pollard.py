@@ -1,9 +1,11 @@
 # 下载 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (跳过 mtp-draft 子目录和纯 MTP 分片)
 import json, os, subprocess, time, threading
 from concurrent.futures import ThreadPoolExecutor
-files = json.load(open('/root/local_llm/glm5.3-mixed/pollard_files.json'))
-skip_shards = set(json.load(open('/root/local_llm/glm5.3-mixed/pollard_skip_shards.json')))
-DST = '/root/local_llm/models/glm53_pollard_gptq'
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根
+files = json.load(open(f'{ROOT}/research/pollard_files.json'))
+skip_shards = set(json.load(open(f'{ROOT}/research/pollard_skip_shards.json')))
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+DST = f'{MODELS}/glm53_pollard_gptq'
 BASE = 'https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/'
 files = [(p, s) for p, s in files if not p.startswith('mtp-draft-gptq-int8/') and p not in skip_shards]
 lock = threading.Lock()

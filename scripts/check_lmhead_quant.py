@@ -1,7 +1,9 @@
 # lm_head int8 分组粒度误差实测: fp16 原值 vs int8 g128/g32/g16 (对称 RTN), 权重误差 + 模拟 logits 误差
+import os
 import numpy as np
 
-PATH = '/root/local_llm/models/glm53_local/cuda/lm_head.fp16.bin'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+PATH = f'{MODELS}/glm53_local/cuda/lm_head.fp16.bin'
 VOCAB, D = 154880, 6144
 rng = np.random.default_rng(7)
 rows = np.sort(rng.choice(VOCAB, 4096, replace=False))

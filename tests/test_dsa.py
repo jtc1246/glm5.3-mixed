@@ -7,9 +7,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 
 sys.path.insert(0, f'{ROOT}/tests')
 import fp8_ref as fp8
 
-LOCAL = '/root/local_llm/models/glm53_local'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+LOCAL = f'{MODELS}/glm53_local'
 N, NL, SLOT, TOPSEL = 2200, 7, 3, 2048
-lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_reset()
 rng = np.random.default_rng(42)

@@ -10,7 +10,8 @@ import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-LOCAL = '/root/local_llm/models/glm53_local'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+LOCAL = f'{MODELS}/glm53_local'
 D, VOCAB, NL, ND = 6144, 154880, 78, 3
 QL, KVL, RP, KVD, NH, QKH = 2048, 512, 64, 576, 64, 256
 FFD, FFE, NE, TOPK = 12288, 2048, 256, 8
@@ -147,7 +148,7 @@ def ref_forward(tokens, n_layers):  # 返回最后一个 token 在 n_layers 深�
 
 import os
 ROWCMP = os.environ.get('GLM_TEST_ROWCMP') == '1'
-lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 tokens = [109377, 11]  # "你好" ","
 for n_layers in [1, 4]:

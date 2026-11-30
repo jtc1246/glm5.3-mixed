@@ -4,13 +4,14 @@ import ctypes, sys, time
 import numpy as np
 from tokenizers import Tokenizer
 
-LOCAL = '/root/local_llm/models/glm53_local'
-MODEL = '/root/local_llm/models/glm53_pollard_gptq'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+LOCAL = f'{MODELS}/glm53_local'
+MODEL = f'{MODELS}/glm53_pollard_gptq'
 VOCAB = 154880
 EOS = {154820, 154827, 154829}
 tok = Tokenizer.from_file(f'{MODEL}/tokenizer.json')
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
-lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 logits = np.zeros(VOCAB, dtype=np.float32)
 lp = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))

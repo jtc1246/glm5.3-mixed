@@ -3,17 +3,19 @@ import ctypes, json, struct, sys, os, time
 import numpy as np
 from concurrent.futures import ThreadPoolExecutor
 
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根
+sys.path.insert(0, f'{ROOT}/vendor')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-SRC = '/root/local_llm/models/glm53_official_nonexpert/nonexpert.safetensors'
-OUT_DIR = '/root/local_llm/models/glm53_cuda_part'
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
+SRC = f'{MODELS}/glm53_official_nonexpert/nonexpert.safetensors'
+OUT_DIR = f'{MODELS}/glm53_cuda_part'
 OUT = os.path.join(OUT_DIR, 'cuda_weights.safetensors')
 Q4_K, ROW_BYTES_PER_256 = 12, 144
 CONVERT_SUFFIX = ('self_attn.q_a_proj.weight', 'self_attn.q_b_proj.weight', 'self_attn.kv_a_proj_with_mqa.weight', 'self_attn.kv_b_proj.weight', 'self_attn.o_proj.weight', 'shared_experts.gate_proj.weight', 'shared_experts.up_proj.weight', 'shared_experts.down_proj.weight', 'mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight')  # mlp.xx_proj 只有 dense 层 0-2 存在 (专家不在本文件)
 
-g = ctypes.CDLL('/root/local_llm/glm5.3-mixed/vendor/llama.cpp/build/bin/libggml-base.so')
+g = ctypes.CDLL(f'{ROOT}/vendor/llama.cpp/build/bin/libggml-base.so')
 g.ggml_quantize_chunk.restype = ctypes.c_size_t
 g.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_float)]
 E4M3_LUT = np.zeros(256, dtype=np.float32)  # fp8 e4m3fn 查表
