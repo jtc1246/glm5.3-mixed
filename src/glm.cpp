@@ -42,7 +42,7 @@ const int NORM_F = D + D + Q_LORA + KV_LORA; // norms.f32.bin 每层 float 数
 
 string G_dir;
 CUdeviceptr G_embed = 0, G_lmq8 = 0, G_norms = 0, G_gate = 0;
-CUdeviceptr G_attn = 0, G_shared = 0, G_dense = 0, G_kvbt = 0, G_cache = 0;
+CUdeviceptr G_attn = 0, G_shared = 0, G_dense = 0, G_kvbt = 0, G_cache = 0, G_cscale = 0; // KV = Q8_0: 量化值/块 scale 两平面
 int G_max_layers = N_LAYER;
 CUfunction F_add_extra, F_quant8, F_w4a8, F_copyf, F_flag, F_quant_q8_0, F_gemv_q8_0, F_repack_q8, F_dq_kvb_t, F_gemv_q4k2, F_gemv_q4k_sk, F_gemv_glu;
 CUfunction F_gemv_q4k, F_gemv_f16, F_gemv_f32w, F_gemv_i4, F_add_norm, F_norm_only, F_embed, F_silu_mul, F_rope, F_q_latent, F_attn, F_attn_uv;
@@ -57,14 +57,16 @@ CUfunction F_attn_mrg;
 // ---- prefill chunk (批量 T<=256) ----
 const int PF_T = 256, PF_TB = 16; // chunk 大小 / topk 子批 query 数
 CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qlat_pf, F_attn_pf, F_uv_pf, F_f32w_pf, F_quant8_pf;
-CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf;
+CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf, F_xaux_pf;
 CUdeviceptr P_x = 0, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_olat = 0, P_att = 0, P_aout = 0;
 CUdeviceptr P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_ynpu = 0, P_gate = 0;
 CUdeviceptr P_ikraw = 0, P_iqraw = 0, P_iqh = 0, P_iw32 = 0, P_sel = 0, P_sc = 0, P_hist = 0, P_st = 0, P_cnt = 0, P_off = 0;
 CUdeviceptr P_pos = 0, P_toks = 0, P_xq8 = 0, P_xsx = 0, P_rg = 0, P_ru = 0, P_rh8 = 0, P_rhs = 0, P_restab_d = 0;
 uint8_t* P_restab_h = nullptr; // 映射 pinned [PF_T][128] (与 decode restab 同格式)
 float* P_gate_h = nullptr; // d2h 目标 (pinned)
-uint16_t* P_xh2_h = nullptr; // [T][D] f16 (pinned, NPU 广播源)
+CUdeviceptr P_xu8 = 0, P_xaux = 0; // NPU W4A8 广播源: u8 池 [T][6144] + aux [T][3][48] f32
+uint8_t* P_xu8_h = nullptr;
+float* P_xaux_h = nullptr;
 float* P_ynpu_h = nullptr; // [T][D] f32 (pinned, 8 芯归约结果)
 uint8_t* P_meta_h = nullptr; // NPU meta blob [etab|tix|wrt]
 int G_cntstride = 0; // topk 分块计数区步长 (i32)
@@ -267,8 +269,9 @@ void attention(int L) {
     p3(2, t3);
     pa(0, tp);
     CUdeviceptr posp = G_dyn + 4;
-    CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM; // fp8, 1B/维
-    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, posp, EPS_SUB); // rope + kv norm 融合, pos 设备常驻
+    CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM; // Q8_0 量化值平面 (1B/维)
+    CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2; // 块 scale 平面 (fp16)
+    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, posp, EPS_SUB); // rope + kv norm 融合 + Q8_0 量化
     pa(1, tp);
     if (G_idx_own[L] >= 0) { // DSA indexer: k 入缓存 (任何 ctx 都要); 打分+top2048 只在长 ctx 段 (G_dsa_seg)
         int s = G_idx_own[L];
@@ -299,7 +302,7 @@ void attention(int L) {
     CUdeviceptr kvb = base + OFF_KVB; // uv 用 q4_K 原位; q_latent 用加载时转置的 f16 k 部分
     Cu::launch(F_q_latent, N_HEAD * KV_LORA / 8, 1, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, G_q, G_qc);
     pa(2, tp);
-    Cu::launch(F_attn, N_HEAD / 8, 16, 128, cache_l, G_qc, posp, SCALE, G_sel, G_po, G_pml); // split: 8 头/block x 16 段
+    Cu::launch(F_attn, N_HEAD / 8, 16, 128, cache_l, cs_l, G_qc, posp, SCALE, G_sel, G_po, G_pml); // split: 8 头/block x 16 段
     Cu::launch(F_attn_mrg, N_HEAD, 1, 128, G_po, G_pml, posp, G_olat);
     pa(3, tp);
     Cu::launch(F_attn_uv, 256 / 4, N_HEAD, 128, kvb, RB_KVL, G_olat, G_att16);
@@ -468,12 +471,13 @@ void prefill_chunk(const int* toks, int T) {
         CUdeviceptr base = G_attn + ATTN_L * L;
         CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
         CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM;
+        CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2;
         Cu::launch(F_addnorm_pf, T, 1, 1024, P_x, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
         Cu::launch(F_gemm_q4k, gT, (2048 + 63) / 64, 128, base, RB_D, D, 2048, P_xh, T, P_qa);
         Cu::launch(F_gemm_q4k, gT, (576 + 63) / 64, 128, base + OFF_KVA, RB_D, D, 576, P_xh, T, P_kva);
         Cu::launch(F_norm_only_pf, T, 1, 1024, P_qa, norms_l + (uint64_t)(D + D) * 4, P_qah, Q_LORA, EPS_SUB);
         Cu::launch(F_gemm_q4k, gT, 16384 / 64, 128, base + OFF_QB, RB_QL, Q_LORA, 16384, P_qah, T, P_q);
-        Cu::launch(F_rope_pf, 18, T, 128, P_q, P_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, P_pos, EPS_SUB);
+        Cu::launch(F_rope_pf, 18, T, 128, P_q, P_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, P_pos, EPS_SUB);
         if (G_idx_own[L] >= 0) { // indexer: k 入缓存 + (需要时) 每 query 的 top-2048
             int s = G_idx_own[L];
             CUdeviceptr kc = G_idxc + (uint64_t)s * G_ctx * IDX_HD;
@@ -501,7 +505,7 @@ void prefill_chunk(const int* toks, int T) {
             }
         }
         Cu::launch(F_qlat_pf, N_HEAD * KV_LORA / 8, T, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, P_q, P_qc);
-        Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, P_qc, P_pos, SCALE, P_sel, P_olat);
+        Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, P_pos, SCALE, P_sel, P_olat);
         Cu::launch(F_uv_pf, 256 / 4, N_HEAD, 128, base + OFF_KVB, RB_KVL, P_olat, P_att, T);
         Cu::launch(F_gemm_q4k, gT, D / 64, 128, base + OFF_O, RB_ATT, 16384, D, P_att, T, P_aout);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_aout, T * D);
@@ -517,8 +521,11 @@ void prefill_chunk(const int* toks, int T) {
         }
         int m = L - N_DENSE;
         Cu::launch(F_f32w_pf, N_EXP / 4, T, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, P_xh2, P_gate);
-        Cu::d2h(P_gate_h, P_gate, (uint64_t)T * N_EXP * 4); // 同步点: 路由分数 + xh2 下行
-        Cu::d2h(P_xh2_h, P_xh2, (uint64_t)T * D * 2);
+        Cu::launch(F_quant8_pf, D / 128, T, 128, P_xh2, P_xq8, P_xsx, D); // W4A8: x 量化 (GPU/NPU 同一份)
+        Cu::launch(F_xaux_pf, D / 128, T, 128, P_xq8, P_xsx, P_xu8, P_xaux);
+        Cu::d2h(P_gate_h, P_gate, (uint64_t)T * N_EXP * 4); // 同步点: 路由分数 + NPU 广播数据下行
+        Cu::d2h(P_xu8_h, P_xu8, (uint64_t)T * D);
+        Cu::d2h(P_xaux_h, P_xaux, (uint64_t)T * 144 * 4);
         const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
         int ecnt[244] = {};
         for (int t = 0; t < T; t++) { // CPU 路由: sigmoid + bias top8 (与 decode route_layer 同语义)
@@ -561,11 +568,10 @@ void prefill_chunk(const int* toks, int T) {
         Cu::launch(F_gemm_q4k, gT, FF_EXP / 64, 128, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, P_xh2, T, P_u);
         Cu::launch(F_silu_mul, 512, 1, 256, P_g, P_u, P_h16, T * FF_EXP);
         Cu::launch(F_gemm_q4k, gT, D / 64, 128, b + 2 * (uint64_t)FF_EXP * RB_D, RB_FFE, FF_EXP, D, P_h16, T, P_fout);
-        Cu::launch(F_quant8_pf, D / 128, T, 128, P_xh2, P_xq8, P_xsx, D);
         Cu::launch3(F_resgu_pf, FF_EXP / 4, 1, (unsigned)T, 128, G_resident, P_restab_d, P_xq8, P_xsx, D, P_rg, P_ru);
         Cu::launch3(F_ressq_pf, FF_EXP / 128, 8, (unsigned)T, 128, P_restab_d, P_rg, P_ru, P_rh8, P_rhs);
         Cu::launch3(F_resdn_pf, (D + 3) / 4, 1, (unsigned)T, 128, G_resident, P_restab_d, P_rh8, P_rhs, P_fout);
-        Npu::pf_layer(m, T, P_xh2_h, P_meta_h); // 阻塞等 8 芯 (GPU 共享/驻留与之并行)
+        Npu::pf_layer(m, T, P_xu8_h, P_xaux_h, P_meta_h); // 阻塞等 8 芯 (GPU 共享/驻留与之并行)
         for (int i = 0; i < T * D; i += 8) { // 8 芯 partial AVX 归约
             __m256 acc = _mm256_loadu_ps(Npu::G_chips[0].pfy_pin + i);
             for (int c = 1; c < Npu::NCHIP; c++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[c].pfy_pin + i));
@@ -648,6 +654,7 @@ void glm_init(const char* dir, int gpu) {
     F_tkc_pf = Cu::func("k_tk_cnt_pf");
     F_tks_pf = Cu::func("k_tk_scan_pf");
     F_tkw_pf = Cu::func("k_tk_write_pf");
+    F_xaux_pf = Cu::func("k_xaux_pf");
     F_add_extra = Cu::func("k_add");
     F_quant8 = Cu::func("k_quant8");
     F_w4a8 = Cu::func("k_gemv_w4a8");
@@ -682,8 +689,9 @@ void glm_init(const char* dir, int gpu) {
     for (int L = 0; L < N_LAYER; L++) Cu::launch(F_dq_kvb_t, KV_LORA, N_HEAD, 128, G_attn + ATTN_L * L + OFF_KVB, RB_KVL, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2);
     if (getenv("GLM_CTX")) G_ctx = atoi(getenv("GLM_CTX"));
     if (G_ctx < 4096) G_ctx = 4096;
-    fprintf(stderr, "ℹ️ KV 容量 %d tokens (fp8 KV %.1fGB + indexer %.1fGB)\n", G_ctx, (uint64_t)N_LAYER * G_ctx * KV_DIM / 1e9, (uint64_t)N_IDX * G_ctx * IDX_HD / 1e9);
-    G_cache = Cu::alloc((uint64_t)N_LAYER * G_ctx * KV_DIM); // fp8 e4m3, 1B/维
+    fprintf(stderr, "ℹ️ KV 容量 %d tokens (Q8_0 KV %.1fGB + indexer fp8 %.1fGB)\n", G_ctx, (uint64_t)N_LAYER * G_ctx * (KV_DIM + (KV_DIM / 32) * 2) / 1e9, (uint64_t)N_IDX * G_ctx * IDX_HD / 1e9);
+    G_cache = Cu::alloc((uint64_t)N_LAYER * G_ctx * KV_DIM); // Q8_0 量化值 (1B/维)
+    G_cscale = Cu::alloc((uint64_t)N_LAYER * G_ctx * (KV_DIM / 32) * 2); // Q8_0 块 scale (fp16, 18 块/行)
     for (int L = 0; L < N_LAYER; L++) G_idx_own[L] = L < 3 ? L : (L >= 6 && (L - 6) % 4 == 0 ? 3 + (L - 6) / 4 : -1); // indexer 层: 0,1,2,6,10,...,74
     G_idxc = Cu::alloc((uint64_t)N_IDX * G_ctx * IDX_HD);
     G_ikraw = Cu::alloc(IDX_HD * 4);
@@ -741,7 +749,10 @@ void glm_init(const char* dir, int gpu) {
         memset(P_restab_h, 0, (uint64_t)PF_T * 128);
         P_restab_d = Cu::devptr(P_restab_h);
         P_gate_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * N_EXP * 4);
-        P_xh2_h = (uint16_t*)Cu::alloc_pinned((uint64_t)PF_T * D * 2);
+        P_xu8 = Cu::alloc((uint64_t)PF_T * D);
+        P_xaux = Cu::alloc((uint64_t)PF_T * 144 * 4);
+        P_xu8_h = (uint8_t*)Cu::alloc_pinned((uint64_t)PF_T * D);
+        P_xaux_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * 144 * 4);
         P_ynpu_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * D * 4);
         P_meta_h = (uint8_t*)malloc(244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2);
     }
@@ -929,9 +940,10 @@ void glm_dbg_fp8(const float* in, uint8_t* out, int n) { // GPU f32->e4m3 批量
     Cu::d2h(out, G_dbgbuf + (uint64_t)n * 4, n);
 }
 
-void glm_dbg_kvrow(int L, int t, uint8_t* out) { // KV cache 一行 (576B fp8)
+void glm_dbg_kvrow(int L, int t, uint8_t* out) { // KV cache 一行 Q8_0: [576B 量化值][36B 块 scale fp16]
     Cu::use();
-    Cu::d2h(out, G_cache + ((uint64_t)L * G_ctx + t) * KV_DIM, KV_DIM);
+    Cu::d2h(out, G_cache + ((uint64_t)L * G_ctx + t) * KV_DIM, KV_DIM); // 前 576B 量化值
+    Cu::d2h(out + KV_DIM, G_cscale + ((uint64_t)L * G_ctx + t) * (KV_DIM / 32) * 2, (KV_DIM / 32) * 2); // 后 36B 块 scale
 }
 
 void glm_dbg_idxcache(int slot, int t0, int n, uint8_t* out) { // indexer key cache [n][128] fp8
@@ -950,7 +962,8 @@ void glm_dbg_dsa(uint16_t* qh, float* w32, float* scores, int n_scores, int* sel
 
 void glm_bench_pos(int pos) { // 压测: 伪造已有 ctx (KV 填常数, indexer 缓存填伪随机使选择真实散布), 之后 glm_step 耗时即该 ctx 的真实 decode 成本
     Cu::use();
-    Cu::ck(cuMemsetD8Async(G_cache, 0x2C, (uint64_t)N_LAYER * G_ctx * KV_DIM, Cu::G_stream), "memset kv");
+    Cu::ck(cuMemsetD8Async(G_cache, 0x01, (uint64_t)N_LAYER * G_ctx * KV_DIM, Cu::G_stream), "memset kv");
+    Cu::ck(cuMemsetD16Async(G_cscale, 0x3C00, (uint64_t)N_LAYER * G_ctx * (KV_DIM / 32), Cu::G_stream), "memset kvs"); // scale=1.0
     Cu::launch(Cu::func("k_fill_rnd"), 4096, 1, 256, G_idxc, (uint64_t)N_IDX * G_ctx * IDX_HD);
     Cu::sync();
     G_pos = pos;
@@ -1009,15 +1022,15 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
     fprintf(stderr, "\n");
 }
 
-// prefill chunk FFN 单芯同步调试: x16 [T][6144] half, etab [244][2] i32 {m, tok_off}, tix/wrt 定长 (PF_T*8+8) 数组; y_out [T][6144] f32 (本芯 partial)
-void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint16_t* x16, const int* etab, const int* tix, const float* wrt, float* y_out) {
+// prefill chunk FFN 单芯同步调试 (W4A8): xu8 [T][6144] (q+128), aux [T][3][48] f32, etab [244][2] i32 {m, tok_off}, tix/wrt 定长 (PF_T*8+8); y_out [T][6144] f32 (本芯 partial)
+void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const float* aux, const int* etab, const int* tix, const float* wrt, float* y_out) {
     Npu::chip_bind(chip);
     Npu::Chip& ch = Npu::G_chips[chip];
     vector<uint8_t> meta(Npu::PF_META_B);
     memcpy(meta.data(), etab, 244 * 2 * 4);
     memcpy(meta.data() + 244 * 2 * 4, tix, (Npu::PF_T * 8 + 8) * 4);
     memcpy(meta.data() + 244 * 2 * 4 + (Npu::PF_T * 8 + 8) * 4, wrt, (Npu::PF_T * 8 + 8) * 4);
-    Npu::pf_upload(chip, x16, T, meta.data());
+    Npu::pf_upload(chip, xu8, aux, T, meta.data());
     ch.seq++;
     Npu::pf_run_layer(chip, moe_idx, T, ch.seq);
     Npu::ck(aclrtSynchronizeStream(ch.st), "pf dbg sync");

@@ -6,7 +6,6 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
 sys.path.insert(0, f'{ROOT}/vendor')
 sys.path.insert(0, f'{ROOT}/tests')
-import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
@@ -41,6 +40,19 @@ emb = np.memmap(f'{LOCAL}/cuda/embed.fp16.bin', dtype=np.float16, mode='r', shap
 
 def rms(x, w, eps):  # 引擎: f32 归一 x w, 输出 f16
     return ((x * (1.0 / np.sqrt((x.astype(np.float64) * x).mean().astype(np.float32) + eps))) * w).astype(np.float16)
+
+def q8_enc(x):  # ggml Q8_0 语义: 每 32 块 d=amax/127, q=roundf(x/d) (id 由 f32 d 求倒, d 存 fp16)
+    v = x.reshape(-1, 32).astype(np.float32)
+    amax = np.abs(v).max(axis=1, keepdims=True)
+    d = amax / 127.0
+    idv = np.where(d > 0, 1.0 / np.maximum(d, 1e-45), 0.0)
+    y = v * idv
+    q = np.copysign(np.floor(np.abs(y) + 0.5), y).astype(np.int8)  # roundf
+    return q.reshape(-1), d[:, 0].astype(np.float16)
+
+def q8_rt(x):  # 往返: 量化再反量化 (计算语义 w = f16(d)*q)
+    q, d = q8_enc(x)
+    return (np.repeat(d.astype(np.float32), 32) * q).reshape(x.shape)
 
 def rope_rot(r, pos):  # [.., 64] -> 去交织旋转
     inv = (8e6) ** (-2.0 * np.arange(32, dtype=np.float32) / 64)
@@ -79,13 +91,15 @@ def ref_forward(tokens, n_layers):  # 返回最后一个 token 在 n_layers 深�
             q[:, 192:] = rope_rot(q[:, 192:], pos)
             kr = rope_rot(kva[512:], pos)
             ckv = kva[:512] * (1.0 / np.sqrt((kva[:512].astype(np.float64) * kva[:512]).mean().astype(np.float32) + 1e-6)) * nr[2 * D + QL:]
-            row = fp8.roundtrip(np.concatenate([ckv, kr]).astype(np.float32))  # 引擎 KV 为 f32 直转 e4m3
-            if ROWCMP:  # 诊断: 与引擎真实行比对 e4m3 字节 (ULP 边界翻转统计), 并改用引擎行继续
-                eng = np.zeros(576, dtype=np.uint8)
+            row = q8_rt(np.concatenate([ckv, kr]).astype(np.float32))  # 引擎 KV 为 f32 Q8_0 量化
+            if ROWCMP:  # 诊断: 与引擎真实行比对量化字节, 并改用引擎行继续
+                eng = np.zeros(612, dtype=np.uint8)
                 lib.glm_dbg_kvrow(L, pos, eng.ctypes.data_as(ctypes.c_void_p))
-                nbad = int((eng != fp8.encode(np.concatenate([ckv, kr]).astype(np.float32))).sum())
-                if nbad: print(f'  L{L} pos{pos}: 行字节差 {nbad}/576')
-                row = fp8.decode(eng)
+                eq, ed = eng[:576].view(np.int8), eng[576:].view(np.float16)
+                rq, rd = q8_enc(np.concatenate([ckv, kr]).astype(np.float32))
+                nbad = int((eq != rq).sum() + (ed != rd).sum())
+                if nbad: print(f'  L{L} pos{pos}: 行字节差 {nbad}/594')
+                row = (np.repeat(ed.astype(np.float32), 32) * eq).astype(np.float32)
             if len(G_cache[L]) == pos: G_cache[L].append(row)
             else: G_cache[L][pos] = row
             kvb = dq_attn(L, 'kv_b').astype(np.float16).reshape(NH, 448, KVL)  # 引擎常驻 f16

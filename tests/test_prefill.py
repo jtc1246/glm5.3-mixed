@@ -38,7 +38,7 @@ def run_pair(name, ids, nstep):
     seq_ms = (time.time() - t0) / len(ids) * 1000
     la = logits.copy()
     outa = gen(nstep)
-    kva = np.zeros(576, dtype=np.uint8)
+    kva = np.zeros(612, dtype=np.uint8)  # Q8_0 行: [576 量化值][36 scale]
     lib.glm_dbg_kvrow(40, len(ids) // 2, kva.ctypes.data_as(ctypes.c_void_p))
     # B: 批量 prefill
     lib.glm_reset()
@@ -47,14 +47,14 @@ def run_pair(name, ids, nstep):
     pf_ms = (time.time() - t0) / len(ids) * 1000
     lb = logits.copy()
     outb = gen(nstep)
-    kvb = np.zeros(576, dtype=np.uint8)
+    kvb = np.zeros(612, dtype=np.uint8)
     lib.glm_dbg_kvrow(40, len(ids) // 2, kvb.ctypes.data_as(ctypes.c_void_p))
     pa, pb = softmax(la), softmax(lb)
     kl = float((pa * (np.log(pa + 1e-12) - np.log(pb + 1e-12))).sum())
     same = sum(int(a == b) for a, b in zip(outa, outb))
     kvdiff = int((kva != kvb).sum())
     print(f'{name}: 逐token {seq_ms:.1f}ms/tok vs 批量 {pf_ms:.1f}ms/tok ({seq_ms/pf_ms:.1f}x); '
-          f'logits top1 {"一致" if np.argmax(la) == np.argmax(lb) else "不一致"}, KL {kl:.3e}; 续写一致 {same}/{nstep}; KV 行字节差 {kvdiff}/576')
+          f'logits top1 {"一致" if np.argmax(la) == np.argmax(lb) else "不一致"}, KL {kl:.3e}; 续写一致 {same}/{nstep}; KV 行字节差 {kvdiff}/612')
     print(f'  A: {tok.decode(outa)[:80]!r}')
     print(f'  B: {tok.decode(outb)[:80]!r}')
     return outb

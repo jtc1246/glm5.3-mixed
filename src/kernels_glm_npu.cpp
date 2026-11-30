@@ -1388,53 +1388,54 @@ extern "C" __global__ __aicore__ void k_silu_qx8(GM_ADDR y_all, GM_ADDR wvec, GM
 }
 
 // ==================== prefill 批量专家 FFN (chunk, T<=256) ====================
-// 思路 (自 qwen k_gemm_w8p/k_pack_x 移植): W4A8 五平面拆解反量化 fp16 -> mmad fp16 (fp32 累加整个 k)
-// 8 核 expert-parallel (slot%8==core), 每核每专家: 行聚集+zZ打包 -> gu mmad -> silu x 路由权重 -> 打包 -> down mmad -> 原子累加本核 y (核内串行, 全确定性)
-// 元数据: etab [244][2] i32 {m, tok_off}; tix [sum_m] i32 token 号; wrt [sum_m] f32 路由权重
-// scr 每核 (PF_SCR B): xp [48][16][2048] half | hp [2][16][2048] half | yg [256][512] f32; y8 [8][T][6144] f32
+// W4A8 (与 decode 同量化语义): x 由 GPU qx8 (per-128 int8) 后以 u8(+128) 池上传, 片上按专家聚集+打包 zZ,
+// u8xu8 mmad 逐组出 C(int32), epilogue 按 decode 公式修正: y += C*s'*sx + W2*(-128*sx) + s_raw*(-8*Sx*sx)
+// 8 核 expert-parallel (slot%8==core), 每专家按 64 token 分片 (PF_MC); h 片上 silu*路由权 + qx8 再走 down
+// 元数据: etab [244][2] i32 {m, tok_off}; tix/wrt [sum_m]; xpool u8 [T][6144]; xaux [T][3][48] f32 (sx/tt/nc2)
+// scr 每核: xp8 [48][4][2048] u8 | hp8 [2][4][2048] u8 | yg [64][512] f32; y8 [8][T][6144] f32
 
-constexpr int PF_T = 256;
-constexpr uint64_t PF_XP = 48ull * 16 * 2048 * 2, PF_HP = 2ull * 16 * 2048 * 2, PF_YG = 256ull * 512 * 4;
+constexpr int PF_T = 256, PF_MC = 64;
+constexpr uint64_t PF_XP = 48ull * 4 * 2048, PF_HP = 2ull * 4 * 2048, PF_YG = (uint64_t)PF_MC * 512 * 4;
 constexpr uint64_t PF_SCR = PF_XP + PF_HP + PF_YG;
 constexpr int PF_NEXP = 244;
 constexpr uint64_t PF_GU = 1720320, PF_DN = 860160, PF_EXPB = PF_GU + PF_DN;
+// UB 布局 (全 kernel 固定): [0..120832) 阶段局部区; acc @120832 (64KB); sfv/sfv2/tmpv @186368 (3x1KB);
+// xaux @189440 ([64][3][48] f32 36KB); haux @226304 (sx/tt/nc2 各 [128] f32 1.5KB); mk @227840; etl @228096; tixl @230144; wvl @230400
+constexpr uint32_t UB_ACC = 120832, UB_SFV = 186368, UB_SFV2 = 187392, UB_TMPV = 188416, UB_CPV = 189440, UB_XAUX = 190464;
+constexpr uint32_t UB_HAUX = 227328, UB_MK = 228864, UB_ETL = 229120, UB_TIXL = 231168, UB_WVL = 231424;
 
-struct PfEv { // pf_gemm 的事件集 (kernel 内分配一次, 每次调用内部 set/wait 平衡)
-    AscendC::TEventID eq[2], eqf[2], ewh[2], ewf[2], ebl[2], eblf[2], exa[2], exaf[2], em, emf, emv;
+struct PfEv { // pf_gemm8 的事件集 (kernel 内分配一次, 每次调用内部 set/wait 平衡); epk/epkf 为打包乒乓专用
+    AscendC::TEventID eq[2], eqf[2], ewb, ewbf, ebl[2], eblf[2], exa[2], exaf[2], em, emf, ec[2], ecf[2], epk[2], epkf[2];
 };
 
-// 一次 [m, nr] x [nr, k] 的 W4A8-fp16 gemm; mode 0: y 连续写 gyo (行距 nr); mode 1: 按 tix 行散射原子累加进 gyo (行距 6144, 列基 = 块序*256)
-// UB 布局 (与 w8p 一致): qbuf 2x35840 | ti 32K | t2 32K (drain 期借作 ybl) | se 32K | so 32K | sd 2K | co 16K | mk
-__aicore__ inline void pf_gemm(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<uint8_t>& l1, LocalTensor<half>& l0a, LocalTensor<half>& l0b, LocalTensor<float>& l0c,
-                               GlobalTensor<uint8_t>& gw, uint64_t wbase, GlobalTensor<half>& gxp, uint64_t xpb, GlobalTensor<float>& gyo, uint64_t yob,
-                               int m, int nr, int k, int mode, LocalTensor<int32_t> tixl) {
+// 一次 [mc, nr] 的 W4A8 gemm: A = 已打包 u8 zZ (gxp8 + xpb, [kc][M1][2048]), 权重自 gw+wbase (decode 同布局)
+// aux: sx/tt/nc2 标量源 (UB), 下标 = t*axs + g; mode 0: 连续写 gyo (行距 512); mode 1: 按 tixl 行散射原子累加 (行距 6144)
+__aicore__ inline void pf_gemm8(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<uint8_t>& l1, LocalTensor<uint8_t>& l0a, LocalTensor<uint8_t>& l0b, LocalTensor<int32_t>& l0c,
+                                GlobalTensor<uint8_t>& gw, uint64_t wbase, GlobalTensor<uint8_t>& gxp8, uint64_t xpb, GlobalTensor<float>& gyo, uint64_t yob,
+                                LocalTensor<float> axs_sx, LocalTensor<float> axs_tt, LocalTensor<float> axs_nc, int axs,
+                                int mc, int nr, int k, int mode, LocalTensor<int32_t> tixl) {
     LocalTensor<uint8_t> qbuf0 = ub, qbuf1 = ub[35840];
-    LocalTensor<int16_t> ti = ub[71680].ReinterpretCast<int16_t>();
-    LocalTensor<half> t2 = ub[104448].ReinterpretCast<half>();
-    LocalTensor<half> se = ub[137216].ReinterpretCast<half>();
-    LocalTensor<half> so = ub[169984].ReinterpretCast<half>();
-    LocalTensor<half> sd = ub[202752].ReinterpretCast<half>();
-    LocalTensor<float> co0 = ub[205312].ReinterpretCast<float>();
-    LocalTensor<uint16_t> mk = ub[221696].ReinterpretCast<uint16_t>();
-    LocalTensor<float> ybl = ub[104448].ReinterpretCast<float>(); // [16][256] f32, drain 期与 t2 复用
-    int KS = k / 128, SP = KS / 2, M1 = (m + 15) / 16;
+    LocalTensor<uint8_t> wb = ub[71680];
+    LocalTensor<int32_t> co = ub[104448].ReinterpretCast<int32_t>(); // [16 ni][16m][16n] (单 mi 一次 drain)
+    LocalTensor<float> acc = ub[UB_ACC].ReinterpretCast<float>(); // [mc][256]
+    LocalTensor<float> sfv = ub[UB_SFV].ReinterpretCast<float>(); // s_raw f32 [256]
+    LocalTensor<float> sfv2 = ub[UB_SFV2].ReinterpretCast<float>(); // s' (hi /16) [256]
+    LocalTensor<float> tmpv = ub[UB_TMPV].ReinterpretCast<float>();
+    LocalTensor<float> cpv = ub[UB_CPV].ReinterpretCast<float>(); // C 行紧凑化 [256]
+    LocalTensor<uint16_t> mk = ub[UB_MK].ReinterpretCast<uint16_t>();
+    int KS = k / 128, SP = KS / 2, M1 = (mc + 15) / 16;
     AscendC::SetVectorMask<half>(FULL, FULL);
-    AscendC::Duplicate(mk, (uint16_t)0x000F, 16);
-    AscendC::Duplicate(mk[16], (uint16_t)0x0F00, 16);
-    AscendC::Duplicate(mk[32], (uint16_t)0x00F0, 16);
-    AscendC::Duplicate(mk[48], (uint16_t)0x7000, 16);
-    AscendC::Duplicate(mk[64], (uint16_t)0x8000, 16);
-    AscendC::PipeBarrier<PIPE_ALL>();
     AscendC::BinaryRepeatParams bmk(1, 1, 0, 8, 8, 0);
-    AscendC::BinaryRepeatParams bph(1, 1, 1, 8, 8, 8);
-    AscendC::BinaryRepeatParams bsc(1, 1, 0, 16, 16, 1);
+    AscendC::UnaryRepeatParams cp8(1, 1, 8, 4);
     AscendC::UnaryRepeatParams cpa(1, 1, 8, 8);
+    AscendC::UnaryRepeatParams cps(1, 1, 2, 32); // C fractal 行 r 紧凑化: src 跨 1KB, dst 跨 64B
     for (int i = 0; i < 2; i++) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[i]);
-        AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[i]);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(ev.eblf[i]);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev.exaf[i]);
+        AscendC::SetFlag<AscendC::HardEvent::V_M>(ev.ec[i]);
     }
+    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewbf);
     AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(ev.emf);
     uint64_t woff = 0;
     int nblk = (nr + 255) / 256;
@@ -1442,140 +1443,121 @@ __aicore__ inline void pf_gemm(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<u
         int nb = nr - b * 256 < 256 ? nr - b * 256 : 256;
         int NI = nb / 16, nfr = 4 * NI;
         int spb = nfr * 512 + NI * 192;
+        AscendC::PipeBarrier<PIPE_V>();
+        AscendC::Duplicate(acc, 0.0f, mc * 256);
+        AscendC::PipeBarrier<PIPE_V>();
         for (int g = 0; g < KS; g++) {
-            int sp = g / 2, gi = g & 1, p = sp & 1;
+            int sp = g / 2, gi = g & 1, p = sp & 1, p2 = g & 1;
             LocalTensor<uint8_t> qb = p ? qbuf1 : qbuf0;
-            if (gi == 0) {
+            if (gi == 0) { // 权重 sp 块双缓冲预取
                 AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[p]);
                 AscendC::DataCopy(qb, gw[wbase + woff + (uint64_t)sp * spb], spb);
                 AscendC::SetFlag<AscendC::HardEvent::MTE2_V>(ev.eq[p]);
             }
-            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev.exaf[gi]);
-            AscendC::DataCopy(l1[131072 + gi * 65536].ReinterpretCast<half>(), gxp[xpb + (uint64_t)g * M1 * 2048], M1 * 2048);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev.exaf[gi]); // x 切片 -> L1 x 槽
+            AscendC::DataCopy(l1[131072 + gi * 32768], gxp8[xpb + (uint64_t)g * M1 * 2048], M1 * 2048);
             AscendC::SetFlag<AscendC::HardEvent::MTE2_MTE1>(ev.exa[gi]);
             if (gi == 0) AscendC::WaitFlag<AscendC::HardEvent::MTE2_V>(ev.eq[p]);
-            int nby2 = nfr * 256;
-            LocalTensor<half> ms = qb[nfr * 512 + gi * NI * 32].ReinterpretCast<half>();
-            for (int t = 0; t < 4; t++) AscendC::Adds(sd[t * NI * 16], ms, (half)0.0f, NI * 16);
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-            if (gi == 0) {
-                AscendC::And<uint16_t, false>(ti.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk, FULL, (uint8_t)(nby2 / 128), bmk);
-                AscendC::Cast<half, int16_t, false>(se, ti, RoundMode::CAST_NONE, FULL, (uint8_t)(nby2 / 128), cpa);
-            } else {
-                AscendC::And<uint16_t, false>(ti.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk[32], FULL, (uint8_t)(nby2 / 128), bmk);
-                AscendC::Cast<half, int16_t, false>(se, ti, RoundMode::CAST_NONE, FULL, (uint8_t)(nby2 / 128), cpa);
-                AscendC::Muls<half, false>(se, se, (half)(1.0f / 16.0f), FULL, (uint8_t)(nby2 / 128), cpa);
-            }
-            AscendC::Adds<half, false>(se, se, (half)-8.0f, FULL, (uint8_t)(nby2 / 128), cpa);
-            AscendC::Mul<half, false>(se, se, sd, FULL, (uint8_t)nfr, bsc);
-            AscendC::Mul<half, false>(se[128], se[128], sd, FULL, (uint8_t)nfr, bsc);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev.ewh[0]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
-            if (gi == 0) {
-                AscendC::And<uint16_t, false>(ti.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk[16], FULL, (uint8_t)(nby2 / 128), bmk);
-                AscendC::Cast<half, int16_t, false>(so, ti, RoundMode::CAST_NONE, FULL, (uint8_t)(nby2 / 128), cpa);
-                AscendC::Muls<half, false>(so, so, (half)(1.0f / 256.0f), FULL, (uint8_t)(nby2 / 128), cpa);
-            } else {
-                AscendC::And<uint16_t, false>(ti.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk[48], FULL, (uint8_t)(nby2 / 128), bmk);
-                AscendC::Cast<half, int16_t, false>(t2, ti, RoundMode::CAST_NONE, FULL, (uint8_t)(nby2 / 128), cpa);
-                AscendC::And<uint16_t, false>(ti.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk[64], FULL, (uint8_t)(nby2 / 128), bmk);
-                AscendC::Cast<half, int16_t, false>(so, ti, RoundMode::CAST_NONE, FULL, (uint8_t)(nby2 / 128), cpa);
-                AscendC::Sub<half, false>(so, t2, so, FULL, (uint8_t)(nby2 / 128), bph);
-                AscendC::Muls<half, false>(so, so, (half)(1.0f / 4096.0f), FULL, (uint8_t)(nby2 / 128), cpa);
-            }
-            AscendC::Adds<half, false>(so, so, (half)-8.0f, FULL, (uint8_t)(nby2 / 128), cpa);
-            AscendC::Mul<half, false>(so, so, sd, FULL, (uint8_t)nfr, bsc);
-            AscendC::Mul<half, false>(so[128], so[128], sd, FULL, (uint8_t)nfr, bsc);
-            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev.ewh[1]);
-            if (gi == 1) AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[p]);
+            AscendC::SetVectorMask<half>(FULL, FULL);
+            AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewbf); // And 平面 (u8 原值直接喂 mmad)
+            AscendC::And<uint16_t, false>(wb.ReinterpretCast<uint16_t>(), qb.ReinterpretCast<uint16_t>(), mk[gi * 16], FULL, (uint8_t)(nfr * 2), bmk);
+            AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(ev.ewb);
+            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev.ewb);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(ev.eblf[gi]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev.ewh[0]);
-            AscendC::DataCopy(l1[gi * 65536].ReinterpretCast<half>(), se, AscendC::DataCopyParams(4, (uint16_t)(NI * 512 / 32), 0, (uint16_t)(NI * 512 / 32)));
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-            AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(ev.ewh[1]);
-            AscendC::DataCopy(l1[gi * 65536 + (uint32_t)NI * 512].ReinterpretCast<half>(), so, AscendC::DataCopyParams(4, (uint16_t)(NI * 512 / 32), 0, (uint16_t)(NI * 512 / 32)));
-            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
+            AscendC::DataCopy(l1[gi * 65536], wb, nfr * 512);
+            AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewbf);
             AscendC::SetFlag<AscendC::HardEvent::MTE3_MTE1>(ev.ebl[gi]);
             AscendC::WaitFlag<AscendC::HardEvent::MTE3_MTE1>(ev.ebl[gi]);
-            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev.exa[gi]);
             AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev.emf);
-            AscendC::LoadData(l0a, l1[131072 + gi * 65536].ReinterpretCast<half>(), AscendC::LoadData2DParams(0, (uint16_t)(M1 * 8), 1, 0, 0, false, 0));
+            AscendC::WaitFlag<AscendC::HardEvent::MTE2_MTE1>(ev.exa[gi]);
+            AscendC::LoadData(l0a, l1[131072 + gi * 32768], AscendC::LoadData2DParams(0, (uint16_t)(M1 * 4), 1, 0, 0, false, 0));
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE2>(ev.exaf[gi]);
-            AscendC::LoadData(l0b, l1[gi * 65536].ReinterpretCast<half>(), AscendC::LoadData2DParams(0, (uint16_t)(8 * NI), 1, 0, 0, true, 0));
+            AscendC::LoadData(l0b, l1[gi * 65536], AscendC::LoadData2DParams(0, (uint16_t)nfr, 1, 0, 0, true, 0));
             AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(ev.eblf[gi]);
             AscendC::SetFlag<AscendC::HardEvent::MTE1_M>(ev.em);
             AscendC::WaitFlag<AscendC::HardEvent::MTE1_M>(ev.em);
-            AscendC::MmadParams mm((uint16_t)(m == 1 ? 2 : m), (uint16_t)nb, 128, 0, false, g == 0); // m=1 会走 gemv 特殊模式 (A 按向量解读), 补零行凑 2
-            AscendC::Mmad(l0c, l0a, l0b, mm);
+            AscendC::WaitFlag<AscendC::HardEvent::V_M>(ev.ec[p2]);
+            AscendC::MmadParams mm((uint16_t)(mc == 1 ? 2 : mc), (uint16_t)nb, 128, 0, false, true); // 每组独立 C (修正项逐组); m=1 走 gemv 模式须补 2
+            AscendC::Mmad(l0c[p2 * 16384], l0a, l0b, mm);
             AscendC::SetFlag<AscendC::HardEvent::M_MTE1>(ev.emf);
-        }
-        AscendC::SetFlag<AscendC::HardEvent::M_V>(ev.emv);
-        AscendC::WaitFlag<AscendC::HardEvent::M_V>(ev.emv);
-        AscendC::DataCopyEnhancedParams ep;
-        ep.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
-        if (mode == 0) { // yg [m][nr] 连续
-            for (int ni = 0; ni < nb / 16; ni++) {
-                AscendC::DataCopy(co0, l0c[(ni * M1) * 256], AscendC::DataCopyParams(1, (uint16_t)M1, 0, 0), ep);
-                AscendC::PipeBarrier<PIPE_ALL>();
-                for (int mi = 0; mi < M1; mi++) {
-                    int mrows = m - mi * 16 < 16 ? m - mi * 16 : 16;
-                    AscendC::DataCopy(gyo[yob + (uint64_t)(mi * 16) * nr + b * 256 + ni * 16], co0[mi * 256], AscendC::DataCopyParams((uint16_t)mrows, 2, 0, (uint16_t)(nr / 8 - 2)));
-                }
-                AscendC::PipeBarrier<PIPE_ALL>();
-            }
-        } else { // 按 token 行散射, 原子累加 (本核 y 缓冲, 核内顺序确定)
-            AscendC::SetVectorMask<float>(0, 0xFFFF);
+            AscendC::SetFlag<AscendC::HardEvent::M_V>(ev.ecf[p2]);
+            // ---- drain + epilogue (V): 逐 mi 取出 C, 逐 token 行修正累加 ----
+            LocalTensor<half> mh = qb[nfr * 512].ReinterpretCast<half>();
+            LocalTensor<float> mw = qb[nfr * 512 + NI * 64 + gi * NI * 64].ReinterpretCast<float>();
+            AscendC::SetVectorMask<float>(FULL, FULL);
+            AscendC::Cast<float, half, false>(sfv, mh[gi * NI * 16], RoundMode::CAST_NONE, FULL, (uint8_t)(NI / 4), cp8); // s_raw
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Muls<float, false>(sfv2, sfv, gi ? 1.0f / 16.0f : 1.0f, FULL, (uint8_t)(NI / 4), cpa); // hi 平面值带 x16
+            AscendC::WaitFlag<AscendC::HardEvent::M_V>(ev.ecf[p2]);
+            AscendC::DataCopyEnhancedParams ep;
+            ep.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
             for (int mi = 0; mi < M1; mi++) {
-                int mrows = m - mi * 16 < 16 ? m - mi * 16 : 16;
-                AscendC::DataCopy(co0, l0c[mi * 256], AscendC::DataCopyParams((uint16_t)(nb / 16), 1, (uint16_t)(M1 - 1), 0), ep); // 本 mi 的 16 个 ni fractal 一次跨步取出
-                AscendC::PipeBarrier<PIPE_ALL>();
-                for (int ni = 0; ni < nb / 16; ni++)
-                    AscendC::Adds<float, false>(ybl[ni * 16], co0[ni * 256], 0.0f, FULL, 16, AscendC::UnaryRepeatParams(1, 1, 32, 2)); // [16m][16n] -> ybl[r][ni*16]
-                AscendC::PipeBarrier<PIPE_ALL>(); // 原子模式是执行期全局开关: 切换前后清空流水
-                AscendC::SetAtomicAdd<float>();
+                int mrows = mc - mi * 16 < 16 ? mc - mi * 16 : 16;
+                AscendC::DataCopy(co, l0c[p2 * 16384 + mi * 256], AscendC::DataCopyParams((uint16_t)NI, 1, (uint16_t)(M1 - 1), 0), ep); // 本 mi 的 NI 个 fractal
+                AscendC::PipeBarrier<PIPE_V>();
                 for (int r = 0; r < mrows; r++) {
-                    int tok = tixl.GetValue(mi * 16 + r);
-                    AscendC::DataCopy(gyo[yob + (uint64_t)tok * 6144 + b * 256], ybl[r * 256], 256);
+                    int tt = mi * 16 + r;
+                    AscendC::SetVectorMask<float>(0, 0xFFFF);
+                    AscendC::Cast<float, int32_t, false>(cpv, co[r * 16], RoundMode::CAST_NONE, FULL, (uint8_t)NI, cps); // C 行紧凑化 [256]
+                    AscendC::SetVectorMask<float>(FULL, FULL);
+                    float sx = axs_sx.GetValue(tt * axs + g), ttv = axs_tt.GetValue(tt * axs + g), ncv = axs_nc.GetValue(tt * axs + g);
+                    AscendC::Muls<float, false>(tmpv, sfv2, sx, FULL, (uint8_t)(NI / 4), cpa);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::MulAddDst<float, float, false>(acc[tt * 256], cpv, tmpv, FULL, (uint8_t)(NI / 4), AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                    AscendC::Axpy<float, float, false>(acc[tt * 256], mw, ncv, FULL, (uint8_t)(NI / 4), AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Axpy<float, float, false>(acc[tt * 256], sfv, ttv, FULL, (uint8_t)(NI / 4), AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                    AscendC::PipeBarrier<PIPE_V>();
                 }
-                AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::SetAtomicNone();
             }
-            AscendC::SetVectorMask<half>(FULL, FULL);
+            AscendC::SetFlag<AscendC::HardEvent::V_M>(ev.ec[p2]);
+            if (gi == 1) AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[p]); // qb 消费完 (And + meta 读毕)
         }
+        AscendC::PipeBarrier<PIPE_ALL>();
+        if (mode == 0) {
+            AscendC::DataCopy(gyo[yob + (uint64_t)b * 256], acc, AscendC::DataCopyParams((uint16_t)mc, 32, 0, 32)); // yg [mc][512] 列块
+        } else {
+            AscendC::SetAtomicAdd<float>();
+            for (int r = 0; r < mc; r++) AscendC::DataCopy(gyo[yob + (uint64_t)tixl.GetValue(r) * 6144 + b * 256], acc[r * 256], 256);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::SetAtomicNone();
+        }
+        AscendC::PipeBarrier<PIPE_ALL>();
         woff += (uint64_t)SP * spb;
     }
     for (int i = 0; i < 2; i++) {
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[i]);
-        AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[i]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE3>(ev.eblf[i]);
         AscendC::WaitFlag<AscendC::HardEvent::MTE1_MTE2>(ev.exaf[i]);
+        AscendC::WaitFlag<AscendC::HardEvent::V_M>(ev.ec[i]);
     }
+    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewbf);
     AscendC::WaitFlag<AscendC::HardEvent::M_MTE1>(ev.emf);
     AscendC::PipeBarrier<PIPE_ALL>();
 }
 
-// zZ 打包: src 行 (UB, 行距 rowstride half) 的 [16 行][k] -> gxp[xpb + (kc*M1+mi)*2048] 布局 [ki 0..7][16m][16k]
-// 每 (kc, 行) 一条 V (8 个 ki 重复), xq 双缓冲与 MTE3 乒乓
-__aicore__ inline void pf_pack16(LocalTensor<half>& src, int rowstride, int k, LocalTensor<half>& xq0, LocalTensor<half>& xq1,
-                                 GlobalTensor<half>& gxp, uint64_t xpb, int M1, int mi, AscendC::TEventID* epk, AscendC::TEventID* epkf) {
-    AscendC::SetVectorMask<half>(0, 0xFFFFULL);
-    AscendC::UnaryRepeatParams prm(1, 1, 16, 1); // dst 跨 256 half, src 跨 16 half
+// u8 zZ 打包: src (UB, 行距 rowstride 字节) 的 [16 行][k] -> gxp8[xpb + (kc*M1+mi)*2048] 布局 [4ki][16m][32k]
+// 纯位搬运用 And 全 1 掩码 (不走浮点, 任意位模式安全); 每 (kc, 行) 一条 V (4 个 ki 重复)
+__aicore__ inline void pf_pack16u8(LocalTensor<uint8_t>& src, int rowstride, int k, LocalTensor<uint8_t>& xq0, LocalTensor<uint8_t>& xq1,
+                                   GlobalTensor<uint8_t>& gxp8, uint64_t xpb, int M1, int mi, LocalTensor<uint16_t>& ones, AscendC::TEventID* epk, AscendC::TEventID* epkf) {
+    AscendC::SetVectorMask<half>(0, 0xFFFFULL); // 16 个 u16 = 32B = 一个 fractal 行块
+    AscendC::BinaryRepeatParams prm(1, 1, 0, 16, 1, 0); // dst 跨 512B, src 跨 32B, 掩码复用
     for (int kc = 0; kc < k / 128; kc++) {
         int p = kc & 1;
-        LocalTensor<half> xq = p ? xq1 : xq0;
+        LocalTensor<uint8_t> xq = p ? xq1 : xq0;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(epkf[p]);
-        for (int r = 0; r < 16; r++) AscendC::Adds<half, false>(xq[r * 16], src[r * rowstride + kc * 128], (half)0.0f, FULL, 8, prm);
+        for (int r = 0; r < 16; r++)
+            AscendC::And<uint16_t, false>(xq[r * 32].ReinterpretCast<uint16_t>(), src[r * rowstride + kc * 128].ReinterpretCast<uint16_t>(), ones, FULL, 4, prm);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(epk[p]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(epk[p]);
-        AscendC::DataCopy(gxp[xpb + ((uint64_t)kc * M1 + mi) * 2048], xq, 2048);
+        AscendC::DataCopy(gxp8[xpb + ((uint64_t)kc * M1 + mi) * 2048], xq, 2048);
         AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(epkf[p]);
     }
     AscendC::SetVectorMask<half>(FULL, FULL);
 }
 
-// 每层 chunk 专家 FFN 主核: 见文件头注释; y8 需本核先清零
-extern "C" __global__ __aicore__ void k_pf_moe(GM_ADDR w, GM_ADDR etab, GM_ADDR tix, GM_ADDR wrt, GM_ADDR xpool, GM_ADDR scr, GM_ADDR y8, int32_t layer, int32_t T, GM_ADDR flags, int32_t gate_seq, int32_t done_seq)
+// 每层 chunk 专家 FFN 主核 (W4A8): 见节首注释; y8 需本核先清零
+extern "C" __global__ __aicore__ void k_pf_moe(GM_ADDR w, GM_ADDR etab, GM_ADDR tix, GM_ADDR wrt, GM_ADDR xpool, GM_ADDR xaux, GM_ADDR scr, GM_ADDR y8, int32_t layer, int32_t T, GM_ADDR flags, int32_t gate_seq, int32_t done_seq)
 {
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_buf;
@@ -1590,124 +1572,197 @@ extern "C" __global__ __aicore__ void k_pf_moe(GM_ADDR w, GM_ADDR etab, GM_ADDR 
     pipe.InitBuffer(l0c_buf, 256 * 1024);
     LocalTensor<uint8_t> ub = ub_buf.Get<uint8_t>();
     LocalTensor<uint8_t> l1 = l1_buf.Get<uint8_t>();
-    LocalTensor<half> l0a = l0a_buf.Get<half>();
-    LocalTensor<half> l0b = l0b_buf.Get<half>();
-    LocalTensor<float> l0c = l0c_buf.Get<float>();
+    LocalTensor<uint8_t> l0a = l0a_buf.Get<uint8_t>();
+    LocalTensor<uint8_t> l0b = l0b_buf.Get<uint8_t>();
+    LocalTensor<int32_t> l0c = l0c_buf.Get<int32_t>();
     int core = (int)AscendC::GetBlockIdx();
     db_gate(flags, gate_seq);
-    GlobalTensor<uint8_t> gw;
+    GlobalTensor<uint8_t> gw, gxp8, gxpool;
     gw.SetGlobalBuffer((__gm__ uint8_t*)w, 0x7FFFFFFFFFull);
-    GlobalTensor<half> gxp, gxpool;
-    gxp.SetGlobalBuffer((__gm__ half*)scr, 8 * PF_SCR / 2);
-    gxpool.SetGlobalBuffer((__gm__ half*)xpool, (uint64_t)T * 6144);
-    GlobalTensor<float> gy;
+    gxp8.SetGlobalBuffer((__gm__ uint8_t*)scr, 8 * PF_SCR);
+    gxpool.SetGlobalBuffer((__gm__ uint8_t*)xpool, (uint64_t)T * 6144);
+    GlobalTensor<float> gy, gyg, gxa, gwrt;
     gy.SetGlobalBuffer((__gm__ float*)y8, 8ull * PF_T * 6144);
-    GlobalTensor<float> gyg;
     gyg.SetGlobalBuffer((__gm__ float*)scr, 8 * PF_SCR / 4);
-    uint64_t scrb = (uint64_t)core * PF_SCR; // 本核 scratch 基址 (字节)
-    uint64_t xp_h = scrb / 2, hp_h = (scrb + PF_XP) / 2, yg_f = (scrb + PF_XP + PF_HP) / 4; // half/f32 元素偏移
-    uint64_t y8b = (uint64_t)core * PF_T * 6144; // 本核 y 缓冲 (f32 元素)
+    gxa.SetGlobalBuffer((__gm__ float*)xaux, (uint64_t)T * 144);
+    gwrt.SetGlobalBuffer((__gm__ float*)wrt, PF_T * 8 + 8);
     GlobalTensor<int32_t> get_, gtix;
     get_.SetGlobalBuffer((__gm__ int32_t*)etab, PF_NEXP * 2);
     gtix.SetGlobalBuffer((__gm__ int32_t*)tix, PF_T * 8 + 8);
-    GlobalTensor<float> gwrt;
-    gwrt.SetGlobalBuffer((__gm__ float*)wrt, PF_T * 8 + 8);
-    LocalTensor<int32_t> etl = ub_buf.Get<uint8_t>()[222208].ReinterpretCast<int32_t>(); // meta 常驻区 (避开各阶段别名区)
-    LocalTensor<int32_t> tixl = ub_buf.Get<uint8_t>()[224256].ReinterpretCast<int32_t>();
-    LocalTensor<float> wvl = ub_buf.Get<uint8_t>()[225280].ReinterpretCast<float>();
+    uint64_t scrb = (uint64_t)core * PF_SCR;
+    uint64_t xp_b = scrb, hp_b = scrb + PF_XP, yg_f = (scrb + PF_XP + PF_HP) / 4;
+    uint64_t y8b = (uint64_t)core * PF_T * 6144;
+    LocalTensor<int32_t> etl = ub[UB_ETL].ReinterpretCast<int32_t>();
+    LocalTensor<int32_t> tixl = ub[UB_TIXL].ReinterpretCast<int32_t>();
+    LocalTensor<float> wvl = ub[UB_WVL].ReinterpretCast<float>();
+    LocalTensor<float> xauxl = ub[UB_XAUX].ReinterpretCast<float>(); // [mc][3][48]
+    LocalTensor<float> hsx = ub[UB_HAUX].ReinterpretCast<float>(); // [mc*2]
+    LocalTensor<float> htt = ub[UB_HAUX + 512].ReinterpretCast<float>();
+    LocalTensor<float> hnc = ub[UB_HAUX + 1024].ReinterpretCast<float>();
+    LocalTensor<uint16_t> mk = ub[UB_MK].ReinterpretCast<uint16_t>();
     PfEv ev;
     for (int i = 0; i < 2; i++) {
         ev.eq[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_V>();
         ev.eqf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE2>();
-        ev.ewh[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
-        ev.ewf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
         ev.ebl[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_MTE1>();
         ev.eblf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE1_MTE3>();
         ev.exa[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE2_MTE1>();
         ev.exaf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE1_MTE2>();
+        ev.ec[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_M>();
+        ev.ecf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::M_V>();
+    }
+    ev.ewb = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
+    ev.ewbf = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
+    for (int i = 0; i < 2; i++) {
+        ev.epk[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::V_MTE3>();
+        ev.epkf[i] = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE3_V>();
     }
     ev.em = GetTPipePtr()->AllocEventID<AscendC::HardEvent::MTE1_M>();
     ev.emf = GetTPipePtr()->AllocEventID<AscendC::HardEvent::M_MTE1>();
-    ev.emv = GetTPipePtr()->AllocEventID<AscendC::HardEvent::M_V>();
-    { // 本核 y 缓冲清零 ([T][6144] f32) + etab 进 UB
+    AscendC::SetVectorMask<half>(FULL, FULL);
+    AscendC::Duplicate(mk, (uint16_t)0x0F0F, 16);
+    AscendC::Duplicate(mk[16], (uint16_t)0xF0F0, 16);
+    AscendC::Duplicate(mk[32], (uint16_t)0xFFFF, 16); // 打包用全 1 掩码
+    AscendC::PipeBarrier<PIPE_ALL>();
+    LocalTensor<uint16_t> ones = mk[32];
+    { // 本核 y 缓冲清零 + etab 进 UB
         LocalTensor<float> z = ub.ReinterpretCast<float>();
         AscendC::DataCopy(etl, get_, PF_NEXP * 2);
-        AscendC::Duplicate(z, 0.0f, 32768); // 128KB
+        AscendC::Duplicate(z, 0.0f, 24576); // 96KB
         AscendC::PipeBarrier<PIPE_ALL>();
-        for (uint64_t off = 0; off < (uint64_t)T * 6144; off += 32768) {
-            uint64_t n = (uint64_t)T * 6144 - off < 32768 ? (uint64_t)T * 6144 - off : 32768;
+        for (uint64_t off = 0; off < (uint64_t)T * 6144; off += 24576) {
+            uint64_t n = (uint64_t)T * 6144 - off < 24576 ? (uint64_t)T * 6144 - off : 24576;
             AscendC::DataCopy(gy[y8b + off], z, (uint32_t)n);
         }
         AscendC::PipeBarrier<PIPE_ALL>();
     }
     for (int slot = core; slot < PF_NEXP; slot += 8) {
-        int m = etl.GetValue(slot * 2);
-        if (m <= 0) continue;
+        int m_all = etl.GetValue(slot * 2);
+        if (m_all <= 0) continue;
         int toff = etl.GetValue(slot * 2 + 1);
-        int M1 = (m + 15) / 16;
-        uint64_t wb = (uint64_t)layer * PF_NEXP * PF_EXPB + (uint64_t)slot * PF_EXPB;
-        AscendC::DataCopy(tixl, gtix[toff], (m + 7) / 8 * 8); // 本专家 token 表 + 路由权重进 UB
-        AscendC::DataCopy(wvl, gwrt[toff], (m + 7) / 8 * 8);
-        AscendC::PipeBarrier<PIPE_ALL>();
-        { // 阶段1: 行聚集 + x 打包 (UB: xg [16][6144] half @0, xq 2x4KB @196608)
-            LocalTensor<half> xg = ub.ReinterpretCast<half>();
-            LocalTensor<half> xq0 = ub[196608].ReinterpretCast<half>(), xq1 = ub[200704].ReinterpretCast<half>();
-            for (int mi = 0; mi < M1; mi++) {
-                int mrows = m - mi * 16 < 16 ? m - mi * 16 : 16;
-                AscendC::PipeBarrier<PIPE_ALL>();
-                for (int r = 0; r < mrows; r++) AscendC::DataCopy(xg[r * 6144], gxpool[(uint64_t)tixl.GetValue(mi * 16 + r) * 6144], 6144);
-                if (mrows < 16) {
+        uint64_t wb_ = (uint64_t)layer * PF_NEXP * PF_EXPB + (uint64_t)slot * PF_EXPB;
+        for (int m0 = 0; m0 < m_all; m0 += PF_MC) { // 热门专家按 64 token 分片 (权重重读, 罕见)
+            int mc = m_all - m0 < PF_MC ? m_all - m0 : PF_MC;
+            int M1 = (mc + 15) / 16;
+            AscendC::DataCopy(tixl, gtix[toff + m0], (mc + 7) / 8 * 8);
+            AscendC::DataCopy(wvl, gwrt[toff + m0], (mc + 7) / 8 * 8);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            { // 阶段1: 行聚集 (u8 池 + aux) + x 打包
+                LocalTensor<uint8_t> xg = ub; // [16][6144] u8 @0
+                LocalTensor<uint8_t> xq0 = ub[98304], xq1 = ub[100352];
+                for (int mi = 0; mi < M1; mi++) {
+                    int mrows = mc - mi * 16 < 16 ? mc - mi * 16 : 16;
                     AscendC::PipeBarrier<PIPE_ALL>();
-                    AscendC::Duplicate(xg[mrows * 6144], (half)0.0f, (16 - mrows) * 6144);
+                    for (int r = 0; r < mrows; r++) {
+                        int tk = tixl.GetValue(mi * 16 + r);
+                        AscendC::DataCopy(xg[r * 6144], gxpool[(uint64_t)tk * 6144], 6144);
+                        AscendC::DataCopy(xauxl[(mi * 16 + r) * 144], gxa[(uint64_t)tk * 144], 144);
+                    }
+                    if (mrows < 16) {
+                        AscendC::PipeBarrier<PIPE_ALL>();
+                        AscendC::Duplicate(xg[mrows * 6144].ReinterpretCast<half>(), (half)0.0f, (16 - mrows) * 3072); // u8 全 0 = 量化值 -128... 仅为定值, mmad 行不被消费
+                    }
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[0]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[1]);
+                    pf_pack16u8(xg, 6144, 6144, xq0, xq1, gxp8, xp_b, M1, mi, ones, ev.epk, ev.epkf);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[0]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[1]);
                 }
                 AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
-                pf_pack16(xg, 6144, 6144, xq0, xq1, gxp, xp_h, M1, mi, ev.ewh, ev.ewf);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
             }
-            AscendC::PipeBarrier<PIPE_ALL>();
-        }
-        pf_gemm(ev, ub, l1, l0a, l0b, l0c, gw, wb, gxp, xp_h, gyg, yg_f, m, 512, 6144, 0, tixl); // 阶段2: gu (tixl 不用)
-        { // 阶段3: 逐 16 行块 silu(g)*u*w_t -> half -> 打包 hp (UB: yt [16][512] f32 @0, tp [16][256] @32768, hh half @49152, wv @57344)
-            LocalTensor<float> yt = ub.ReinterpretCast<float>();
-            LocalTensor<float> tp = ub[32768].ReinterpretCast<float>();
-            LocalTensor<half> hh = ub[49152].ReinterpretCast<half>();
-            LocalTensor<half> xq0 = ub[196608].ReinterpretCast<half>(), xq1 = ub[200704].ReinterpretCast<half>();
-            AscendC::PipeBarrier<PIPE_ALL>();
-            AscendC::SetVectorMask<float>(FULL, FULL);
-            AscendC::UnaryRepeatParams u_su(1, 1, 32, 64); // [16][512] 行距 -> [16][256] 紧凑
-            AscendC::BinaryRepeatParams b_su(1, 1, 1, 32, 64, 32); // dst=紧凑, src0=行距, src1=紧凑 (Div 用)
-            AscendC::BinaryRepeatParams b_mu(1, 1, 1, 32, 32, 64); // dst=紧凑, src0=紧凑, src1=行距 (Mul u 用)
-            for (int mi = 0; mi < M1; mi++) {
-                int mrows = m - mi * 16 < 16 ? m - mi * 16 : 16;
+            pf_gemm8(ev, ub, l1, l0a, l0b, l0c, gw, wb_, gxp8, xp_b, gyg, yg_f, xauxl, xauxl[48], xauxl[96], 144, mc, 512, 6144, 0, tixl); // gu
+            { // 阶段3: 逐 16 行块 silu(g)*u*w_t -> qx8 (decode 同语义) -> u8 打包 hp8
+                LocalTensor<float> yt = ub.ReinterpretCast<float>(); // [16][512] @0
+                LocalTensor<float> tp = ub[32768].ReinterpretCast<float>(); // [16][256] = [32组][128]
+                LocalTensor<float> ab = ub[49152].ReinterpretCast<float>(); // 临时 [32][128]
+                LocalTensor<float> m64 = ub[65536].ReinterpretCast<float>(); // [32][64]
+                LocalTensor<half> xh = ub[73728].ReinterpretCast<half>(); // [4096]
+                LocalTensor<uint8_t> xu8 = ub[81920]; // [16][256]
+                LocalTensor<float> sc = ub[86016].ReinterpretCast<float>(); // amax/sx/c127/tt/nc 各 [32] 间隔放
+                LocalTensor<uint8_t> xq0 = ub[98304], xq1 = ub[100352];
                 AscendC::PipeBarrier<PIPE_ALL>();
-                AscendC::DataCopy(yt, gyg[yg_f + (uint64_t)mi * 16 * 512], 16 * 512);
+                AscendC::SetVectorMask<float>(FULL, FULL);
+                AscendC::UnaryRepeatParams u_su(1, 1, 32, 64);
+                AscendC::BinaryRepeatParams b_su(1, 1, 1, 32, 64, 32);
+                AscendC::BinaryRepeatParams b_mu(1, 1, 1, 32, 32, 64);
+                for (int mi = 0; mi < M1; mi++) {
+                    int mrows = mc - mi * 16 < 16 ? mc - mi * 16 : 16;
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::DataCopy(yt, gyg[yg_f + (uint64_t)mi * 16 * 512], 16 * 512);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    for (int c = 0; c < 4; c++) AscendC::Muls<float, false>(tp[c * 64], yt[c * 64], -1.0f, FULL, 16, u_su);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Exp(tp, tp, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Adds(tp, tp, 1.0f, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (int c = 0; c < 4; c++) AscendC::Div<float, false>(tp[c * 64], yt[c * 64], tp[c * 64], FULL, 16, b_su);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (int c = 0; c < 4; c++) AscendC::Mul<float, false>(tp[c * 64], tp[c * 64], yt[256 + c * 64], FULL, 16, b_mu);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    for (int r = 0; r < mrows; r++) AscendC::Muls(tp[r * 256], tp[r * 256], wvl.GetValue(mi * 16 + r), 256); // * 路由权重 (decode: 量化前乘)
+                    AscendC::PipeBarrier<PIPE_V>();
+                    // qx8 (k_qx8 同算法, 作用于连续 [32 组][128]): amax -> sx/sinv -> RINT -> xu8(+128) -> Sx -> tt/nc2
+                    LocalTensor<float> amax = sc, sx = sc[64], c127 = sc[128], ttv = sc[192], ncv = sc[256];
+                    AscendC::Abs(ab, tp, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Max<float, false>(m64, ab, ab[64], FULL, 32, AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::BlockReduceMax<float>(ab, m64, 32, 64, 1, 1, 8);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::BlockReduceMax<float>(amax, ab, 4, 64, 1, 1, 8);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Maxs(amax, amax, 1e-30f, 32);
+                    AscendC::Duplicate(c127, 127.0f, 32);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Muls(sx, amax, 1.0f / 127.0f, 32);
+                    AscendC::Div(ttv, c127, amax, 32); // 暂存 sinv
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Brcb(m64, ttv, 4, AscendC::BrcbRepeatParams(1, 8)); // sinv 广播 [32][8]
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::BinaryRepeatParams bgs(1, 1, 0, 16, 16, 1);
+                    AscendC::Mul<float, false>(ab, tp, m64, FULL, 32, bgs);
+                    AscendC::Mul<float, false>(ab[64], tp[64], m64, FULL, 32, bgs);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(tp.ReinterpretCast<int32_t>(), ab, RoundMode::CAST_RINT, 16 * 256); // tp 已消费
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(ab, tp.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Adds(ab, ab, 128.0f, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(xh, ab, RoundMode::CAST_NONE, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Cast(xu8, xh, RoundMode::CAST_NONE, 16 * 256);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Add<float, false>(m64, ab, ab[64], FULL, 32, AscendC::BinaryRepeatParams(1, 1, 1, 8, 16, 16));
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::WholeReduceSum<float>(ttv, m64, 64, 32, 1, 1, 8); // sum(xu)
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Adds(ttv, ttv, -16384.0f, 32); // Sx
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Muls(ttv, ttv, -8.0f, 32);
+                    AscendC::Muls(ncv, sx, -128.0f, 32);
+                    AscendC::PipeBarrier<PIPE_V>();
+                    AscendC::Mul(ttv, ttv, sx, 32); // -8*Sx*sx
+                    AscendC::PipeBarrier<PIPE_V>();
+                    // 写入 h-aux 向量区 ([t*2+g] 下标) + 打包 hp8
+                    AscendC::SetVectorMask<float>(0, 0xFFFFFFFFULL); // 32 元素
+                    AscendC::Adds<float, false>(hsx[mi * 32], sx, 0.0f, FULL, 1, AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                    AscendC::Adds<float, false>(htt[mi * 32], ttv, 0.0f, FULL, 1, AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                    AscendC::Adds<float, false>(hnc[mi * 32], ncv, 0.0f, FULL, 1, AscendC::UnaryRepeatParams(1, 1, 8, 8));
+                    AscendC::SetVectorMask<float>(FULL, FULL);
+                    AscendC::PipeBarrier<PIPE_ALL>();
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[0]);
+                    AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[1]);
+                    pf_pack16u8(xu8, 256, 256, xq0, xq1, gxp8, hp_b, M1, mi, ones, ev.epk, ev.epkf);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[0]);
+                    AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.epkf[1]);
+                }
                 AscendC::PipeBarrier<PIPE_ALL>();
-                for (int c = 0; c < 4; c++) AscendC::Muls<float, false>(tp[c * 64], yt[c * 64], -1.0f, FULL, 16, u_su); // -g
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Exp(tp, tp, 16 * 256);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Adds(tp, tp, 1.0f, 16 * 256); // 1 + e^-g
-                AscendC::PipeBarrier<PIPE_V>();
-                for (int c = 0; c < 4; c++) AscendC::Div<float, false>(tp[c * 64], yt[c * 64], tp[c * 64], FULL, 16, b_su); // g / (1+e^-g)
-                AscendC::PipeBarrier<PIPE_V>();
-                for (int c = 0; c < 4; c++) AscendC::Mul<float, false>(tp[c * 64], tp[c * 64], yt[256 + c * 64], FULL, 16, b_mu); // * u
-                AscendC::PipeBarrier<PIPE_V>();
-                for (int r = 0; r < mrows; r++) AscendC::Muls(tp[r * 256], tp[r * 256], wvl.GetValue(mi * 16 + r), 256); // * 路由权重
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::Cast(hh, tp, RoundMode::CAST_NONE, 16 * 256);
-                AscendC::PipeBarrier<PIPE_V>();
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-                AscendC::SetFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
-                pf_pack16(hh, 256, 256, xq0, xq1, gxp, hp_h, M1, mi, ev.ewh, ev.ewf);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[0]);
-                AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(ev.ewf[1]);
             }
-            AscendC::PipeBarrier<PIPE_ALL>();
+            pf_gemm8(ev, ub, l1, l0a, l0b, l0c, gw, wb_ + PF_GU, gxp8, hp_b, gy, y8b, hsx, htt, hnc, 2, mc, 6144, 256, 1, tixl); // down, 散射累加
         }
-        pf_gemm(ev, ub, l1, l0a, l0b, l0c, gw, wb + PF_GU, gxp, hp_h, gy, y8b, m, 6144, 256, 1, tixl); // 阶段4: down, 散射累加
     }
     AscendC::PipeBarrier<PIPE_ALL>();
     db_done(flags, done_seq);

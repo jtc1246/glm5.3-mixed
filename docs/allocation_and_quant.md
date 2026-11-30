@@ -37,7 +37,7 @@
 | gate / norm | bf16 / f32 原样 | 路由敏感, 绝对不动 (K3.1 调研结论同) |
 | embed | bf16 | lookup 只读 1 行, 无带宽压力 |
 | lm_head | **Q8_0 (ggml 标准块, 加载时从 fp16 转)** | 读数 1.90→1.01GB; 实测 int8 分组敏感度低 (g128/g32/g16 logits 误差 0.65%/0.54%/0.47%), 取 Q8_0 对齐 llama.cpp 系; CUDA 侧原则: 除专家 w4a8 (与 NPU 一致) 外都用 llama.cpp 系格式 |
-| KV cache | **q8: 每维 1 字节 (fp8 e4m3 或 int8+per-token scale, 二选一), 576B/层/token** | ⚠️ 官方 quantization_config **只量化了权重**, KV 存储精度是运行时自选项, 不是模型自带的; bf16 (1152B) 在 1M 下要 94GB 根本放不下, q8 是 1M 的前提, 精度必须 POC 验证 (MLA fp8 KV 有 vLLM/SGLang 先例) |
+| KV cache | **Q8_0 (ggml 块语义: 每 32 元素 fp16 d + int8), 612B/层/token (量化值/scale 两平面存, 行 16B 对齐)** | ⚠️ 官方 quantization_config **只量化了权重**, KV 存储精度是运行时自选项; bf16 (1152B) 在 1M 下 94GB 放不下, q8 是 1M 的前提; 与 CUDA 侧 "llama.cpp 系格式" 原则一致 (2026-11-30 用户定, 替换曾短暂使用的 fp8 e4m3) |
 | indexer key cache | fp8 (128B/层/token) | indexer 打分对 key 只做 ReLU 点积, 本身就是粗筛 |
 | 激活 | NPU 入口 A8 (per-token g128 int8), 芯间/host 中转 bf16 partial | qwen v4 已验证 |
 
@@ -98,7 +98,7 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 
 ### KV cache @1M: 全驻 GPU, host 层降级为后备
 
-全量 q8 KV = 1M x 78 层 x 576B = 47.1GB < 预算 55.4GB → **全驻 GPU, 零额外开销, ctx 零溢出上限 ~1232k**。host zero-copy gather 机制 (已实测 23.5GB/s, 50µs/层) 保留为 >1M 或 workspace 膨胀时的后备, 1M 内不触发。以下两级设计仅在后备场景生效:
+全量 Q8_0 KV = 1M x 78 层 x 612B = 50.0GB < 预算 ~54.8GB → **全驻 GPU, 零额外开销, ctx 零溢出上限 ~1140k** (v12 实测 1M 分配成功)。host zero-copy gather 机制 (已实测 23.5GB/s, 50µs/层) 保留为 >1M 或 workspace 膨胀时的后备, 1M 内不触发。以下两级设计仅在后备场景生效:
 
 - GPU 段 = sink 段 (开头几 k token, DSA 常选) + 最近窗口的全部层
 - **host pinned 21.7GB 接溢出** (中段较老 token)。DSA 每层只注意 top-2048 个 token, 所以 host 侧只需按索引取行。**每 token 上传量**: 每层 = 落在 host 段的选中行 x576B, 最坏 (2048 全落 host) 1.18MB/层 x78 = ~92MB/token, 按 host 份额 46% 均匀期望 ~42MB, 实际更低 (选择偏最近段/sink 段, 都在 GPU)。注意 21 组共享索引省不了这些字节 (每层 KV 数据不同), 只省打分和列表构建。反方向可忽略: 滚动淘汰仅 45KB/token d2h。(对照: 若无 DSA, host 段全量参与是 20GB 级/token, 1M 方案根本不成立)
@@ -145,6 +145,7 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 - 剩余路线: ① 小 kernel 执行类 (core 的 k_attn 单 launch 64 block 欠占用、q_latent/uv 形状损耗) → 融合或重切; k_attn 随 ctx 增长弱, ctx 大时照搬 qwen k_attn_dec 的 ATT_SPLIT+merge; ② 结构性: 错峰 micro-batch (B≥2, 吞吐翻倍但单流延迟不变); ③ prefill 批量化 (§6, 当前逐 token 27ms)
 - **v10 (2026-11-30, DSA top-2048 + fp8 KV + 1M ctx)**: 全部实现并验证。① KV/indexer 缓存改 **fp8 e4m3** (f32 直转单次舍入, `__nv_cvt_*` 硬件指令; numpy 模拟 fp8_ref.py 与 GPU 逐字节一致), 端到端 64 步贪心与 fp16 基线逐字一致 (KL 7e-3) — §7.5 的 KV q8 POC 过线; ② **DSA**: indexer 权重加载时 fp8→f16 (indexer.bin), 每 token k 行 = LayerNorm+interleaved rope 入缓存 (与 numpy 0 误差), 打分 = fp16 内积 (q smem +1 步距消 bank 冲突 + shfl 广播 k + 4 累加器, 曾因 bank 冲突 47ms→17ms@1M), top-2048 = 3 轮 11/11/10bit 精确 radix select + 有序压缩 (tie 取小 t, 与 torch 语义一致; test_dsa.py 与 numpy 逐元素一致), 21 个 indexer 层其余复用 G_sel; ③ 注意力重写 k_attn_sel (8头/block x16 段 split, 修掉 o_latent 576 步距非合并回读) + k_attn_mrg; ④ graph 4 变体 (logits x dsa 段), pos>=2048 选 dsa 变体; GLM_CTX 运行时配 (默认 1M: fp8 KV 47.1GB + indexer 2.8GB 全驻 GPU 实测装下)。**decode 实测 (graph, glm_bench_pos)**: 4k 30.1ms / 32k 30.6 / 128k 32.2 / 256k 34.3 (29.1 tok/s) / 512k 38.7 (25.9) / 1M 46.5ms (21.5 tok/s)。1M 的 ctx 增量 ~17ms 里 score kernel 占 17ms → 下一步 mma 化可到 ~4ms (1M 预计 ~33ms)。大海捞针 2.6k/20k ctx 全过, graph/非 graph 逐字一致; test_layer 阈值放宽到 1e-2 (fp8 行舍入边界对输入 ULP 敏感, 每行 1-3 字节翻档, GLM_TEST_ROWCMP=1 可验证)
 - **v11 (2026-11-30, prefill 批量化)**: glm_prefill(chunk T<=256) 实现并验证, **实测 ~143-162 tok/s** (vs 逐 token 35, 4.4x), 20k 捞针全链路过, 短 prompt 批量 prefill 后 24 步贪心与逐 token 路径逐字一致 (logits KL 1e-3)。构成: ① GPU = tensor core q4_K/f16 gemm (移植 qwen gemm_body + dq8h) 做 5 个注意力投影/shared/dense/indexer 投影 + 批量小 kernel (`*_pf`, grid.y/z=token) + k_attn_pf (每 query 单 block 组在线 softmax) + 打分/topk 16-query 子批 (grid.z); ② NPU = k_pf_moe (8 核 expert-parallel, W4 五平面反量化 fp16 + mmad fp16 fp32 累加, 移植 qwen k_gemm_w8p/k_pack_x; 每核链 = 行聚集→zZ 打包→gu→silu x 路由权→打包→down→原子散射到本核 y, k_pf_red 归并 8 核) — 数值全过 (cos 1.0, test_npu_pf.py); ③ host = CPU 路由 top8 分组 + 8 芯 pf_worker (上传 xh2 f16 + meta, 轮询, 收 y) + AVX 归约。**瓶颈 = NPU V 管线反量化 ~14ms/层/芯 (每专家 ~480µs, 与 m 基本无关)**, T=1024 可摊到 ~1.3ms/token (预计 250-300 tok/s), 需 kernel 内 m>256 分块 + 缓冲扩容; prefill 深 ctx 时打分是第二增量 (标量版 ~0.2ms/query/层@256k), mma 打分一并解决。注意: prefill FFN 用 fp16 激活 (vs decode A8), 两路径数值在量化噪声包络内 (层 0 KV 逐位一致, 深层残差漂移 ~14% RMS 但 logits KL 1e-3)
+- **v12 (2026-11-30, 需求矫正: KV Q8_0 + prefill 回归 W4A8)**: v10 的 e4m3 KV 与 v11 的 prefill fp16 激活均属擅自偏离需求, 全部改正。① KV cache 改 **Q8_0** (ggml 语义: 每 32 元素块 f32 amax/127 存 fp16 d, q=roundf; 量化值/scale 两平面, 612B/层/token, 读取 w=f16(d)·q fp16 乘与 lm_head Q8_0 同语义): test_layer 1e-3 级 (优于 e4m3 的边界敏感), 端到端与 fp16 基线 top1 100% KL 2.5e-3; 1M = 50.0GB 实测仍全驻 GPU, decode 1M 48.1ms (21 tok/s, 较 e4m3 +1.6ms 为 scale 读取) / 256k 35.8ms / 短 ctx 30ms。② prefill 专家改 **W4A8** (与 decode 逐位同量化语义): GPU qx8 后 u8 池 (q+128) + per-(token,组) aux {sx, -8Σq·sx, -128sx} 下发, 片上 And 平面直喂 u8 mmad, 逐组 C(int32) 做 decode 同款修正 epilogue (m>1 批量版, 热门专家按 64 token 分片); h 片上 silu×路由权 + qx8 (CAST_RINT) 再走 down; 数值对照 1e-5~1e-3 全过 (含 m=1 gemv 模式/跨片/满载), 短 prompt 批量与逐 token 24 步贪心逐字一致 (KL 3.5e-4, 优于 fp16 激活版), 20k 捞针过, prefill ~133-160 tok/s 不变
 - 运行: `source CANN set_env.sh && python -u glm_chat.py "问题"` (prefill 自动走批量; GLM_NPU=0 回退盘流式, GLM_PROF=1/2/4 相位分解, GLM_CTX 改容量)
 
 ## 5. decode 单流时间预算 (v9 doorbell 单价标定)
@@ -180,7 +181,7 @@ decode PCIe 流量 ~13MB/token (ctx 无关), 共享 x16 上行完全无压力; �
 2. ✅ 已验证 (tests/npu_fanout): **多线程并发小 memcpy 不串行化** — 8 线程各对自己芯 4B 同步拷贝单次 5.9→7.9µs (+34%), 合计近线性; 真实周期: 扇出 8 芯 h2d 全完成 10.9µs / 收齐 d2h 11.1µs / 完整往返 21.5µs。汇合点单价从 30µs/hop 预算下修到 ~11-22µs+数据传输, 同步项 4.5ms 预算宽裕 (实际预计 2.5-3.5ms); o_proj TP break-even 恰压线, 维持骨架后再评
 3. ✅ 已验证 (tests/npu_fanout/probe): **拥塞下 4B 延迟有界无病态**。基线 p50 5.7-5.8µs / p99 ~7; 3 卡 d2h 打满上行时: 空闲卡 h2d 23.9 / d2h 16.7, 负载卡自己 h2d 23.9 / **d2h 42.5** (排自己大包后面, 最差); h2d 负载 (prefill 广播方向) 更温和: 空闲卡 h2d 16.7 / d2h 9.5; 全场 p99<47µs max<70µs。规律: 小拷贝的 数据或完成确认 要过打满的那个方向就排队 (+10-37µs)。含义: decode (PCIe 几乎空闲) doorbell 维持 5.8µs; prefill 期汇合点 ~10-24µs 可接受; 设计注意避免在正做同向大传输的卡上同步轮询 (或接受 ~40µs)
 4. **W4 专家误差抽查** (GPU 做, 逐层): gpustack 版已带 MSE clip + GPQA/NLL 评测, 压力不大, 但仍抽几层对我们的 repack+kernel 做端到端逐位/输出误差验证; kv_b 单独评
-5. ✅ 已验证 (2026-11-30, v10): 选 **fp8 e4m3** (f32 直转单次舍入, 硬件 cvt 指令); 端到端 64 步贪心与 fp16 KV 基线逐字一致, KL 均值 7e-3, top1 100% — 过线; int8+per-token scale 备选未启用
+5. ✅ 已验证 (2026-11-30, v10 用 fp8 e4m3 过线 KL 7e-3; v12 按用户要求定为 **Q8_0**, 精度更好: 端到端贪心与 fp16 基线逐字一致, KL 均值 2.5e-3, test_layer 1e-3 级)
 6. ✅ 已验证 (tests/host_pin): 22GB pinned+mapped 分配 3.2s 成功 (不受 ulimit -l 限制); GPU zero-copy 乱序 576B gather 23.5 GB/s, 每层 50µs, 最坏 3.9ms/期望 1.8ms 且可流水 — GPU 直拉定为正式方案, CPU gather 为备胎
 7. decode 骨架: 2 芯 x 真实切片尺寸跑真 kernel + doorbell + 层循环 + GPU 真维度 attention 段, 验收 ≤22ms/token 折算
 8. 磁盘: gpustack 下载 372.3GiB + repack 产物 ~397GB, 需 ~800GB 空闲盘 (免掉了 703.7GiB 原版)

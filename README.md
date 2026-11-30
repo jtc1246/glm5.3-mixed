@@ -2,7 +2,7 @@
 
 GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
 
-当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + fp8 KV, 全驻 GPU)。单流 decode 短 ctx **~29ms/token (34 tok/s)**, 256k 34ms (29 tok/s), 1M 46.5ms (21.5 tok/s); prefill 批量 (chunk 256, GPU tensor core + NPU fp16 mmad) **~150-160 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 2.6k/20k 大海捞针通过 (详见 docs/allocation_and_quant.md §4.6 v10/v11)。
+当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~30ms/token (33 tok/s)**, 256k 35.8ms (28 tok/s), 1M 48.1ms (20.8 tok/s); prefill 批量 (chunk 256, GPU tensor core gemm + NPU **W4A8** 批量 mmad, 与 decode 同量化语义) **~130-160 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 2.6k/20k 大海捞针通过 (详见 docs/allocation_and_quant.md §4.6 v10-v12)。
 
 ## 用法
 
