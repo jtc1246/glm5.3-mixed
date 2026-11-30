@@ -1,7 +1,7 @@
 #ifndef GLM_NPU_H
 #define GLM_NPU_H
 
-// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: [k_db_gate] k_qx8(x) -> 8x k_gemm_w8g -> k_silu_w -> k_qx8(h) -> k_gemm_w8sp -> done
+// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_qx8g(x,带铃) -> k_gemm_w8gu2(每核独吞一专家) -> k_silu_qx8(融合) -> k_gemm_w8sp -> done
 // 权重 = repack_npu 产出的 chip{c}.bin; 专家地址动态 -> kernel 从 GM 表取偏移 (host 敲铃前写好)
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
@@ -19,8 +19,10 @@
 #include "aclrtlaunch_k_qx8g.h"
 #include "aclrtlaunch_k_gemm_w8g.h"
 #include "aclrtlaunch_k_gemm_w8gu.h"
+#include "aclrtlaunch_k_gemm_w8gu2.h"
 #include "aclrtlaunch_k_gemm_w8sp.h"
 #include "aclrtlaunch_k_silu_w.h"
+#include "aclrtlaunch_k_silu_qx8.h"
 
 namespace {
 namespace Npu {
@@ -54,20 +56,42 @@ bool G_npu_on = false;
 
 void chip_bind(int c) { ck(aclrtSetCurrentContext(G_chips[c].ctx), "SetCurrentContext"); }
 
-void load_blob(int c, const char* path) { // 单芯权重加载: pread 64MB 块 -> pinned -> h2d
+// gu 段加载时字节置换: 磁盘 ni4 (每核 64 行 x8 核, repack 固化格式, 权重文件永远不动) -> kernel ni16 (每核独吞一专家, 2 块 x256 行)
+// 同一批 16 行块/scale/W2 只换摆放位置, 逐字节等价; 常量: ni4 spb=8960 scale 区 8192 起, ni16 spb=35840 scale 区 32768 起
+void permute_gu(const uint8_t* src, uint8_t* dst) {
+    const uint64_t GU_CORE = 24ull * 4 * 2240, GU_BLK = 24ull * 16 * 2240;
+    for (int blk = 0; blk < 2; blk++) for (int sp = 0; sp < 24; sp++) {
+        uint8_t* d = dst + (uint64_t)blk * GU_BLK + (uint64_t)sp * 35840;
+        for (int q = 0; q < 4; q++) { // 旧核 blk*4+q 的 4 个 16 行块 -> 新块内 ni16 = q*4..q*4+3
+            const uint8_t* s = src + (uint64_t)(blk * 4 + q) * GU_CORE + (uint64_t)sp * 8960;
+            for (int t = 0; t < 4; t++) memcpy(d + (t * 16 + q * 4) * 512, s + t * 2048, 2048);
+            for (int gi = 0; gi < 2; gi++) {
+                memcpy(d + 32768 + gi * 512 + q * 128, s + 8192 + gi * 128, 128); // scale fp16 [gi][ni][16]
+                memcpy(d + 33792 + gi * 1024 + q * 256, s + 8448 + gi * 256, 256); // W2 f32 [gi][ni][16]
+            }
+        }
+    }
+}
+
+void load_blob(int c, const char* path) { // 单芯权重加载: 按专家对齐 pread -> gu 置换 ni4->ni16 (down 原样) -> pinned -> h2d
     Chip& ch = G_chips[c];
     int fd = open(path, O_RDONLY);
     if (fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", path); _Exit(1); }
     uint64_t sz = LAYER_BYTES * N_MOE;
-    const uint64_t CH = 64 << 20;
+    const uint64_t CH = 24 * EXP_BYTES; // 24 专家/块 ~62MB, 整文件为平铺专家记录可整除切块
+    std::vector<uint8_t> ra(CH);
     void* buf = nullptr;
     ck(aclrtMallocHost(&buf, CH), "MallocHost");
     for (uint64_t off = 0; off < sz; off += CH) {
         uint64_t len = off + CH <= sz ? CH : sz - off;
         for (uint64_t got = 0; got < len;) {
-            ssize_t r = pread(fd, (char*)buf + got, len - got, off + got);
+            ssize_t r = pread(fd, ra.data() + got, len - got, off + got);
             if (r <= 0) { fprintf(stderr, "❌ pread %s\n", path); _Exit(1); }
             got += r;
+        }
+        for (uint64_t e = 0; e < len / EXP_BYTES; e++) {
+            permute_gu(ra.data() + e * EXP_BYTES, (uint8_t*)buf + e * EXP_BYTES);
+            memcpy((uint8_t*)buf + e * EXP_BYTES + GU_BYTES, ra.data() + e * EXP_BYTES + GU_BYTES, DN_BYTES);
         }
         ck(aclrtMemcpy((char*)ch.d_w + off, len, buf, len, ACL_MEMCPY_HOST_TO_DEVICE), "h2d blob");
     }
@@ -113,9 +137,8 @@ void enqueue_layer(int c, int gate_seq, int done_seq) {
     Chip& ch = G_chips[c];
     char* scr = (char*)ch.d_scr;
     ck(ACLRT_LAUNCH_KERNEL(k_qx8g)(8, ch.st, scr + UP_X, ch.d_xrep, ch.d_xaux, D_, ch.d_flag, gate_seq), "qx8g x");
-    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu)(8, ch.st, ch.d_w, scr + UP_TGU, ch.d_xrep, ch.d_xaux, ch.d_yall, 512, D_, ch.d_flag, 0, 0), "w8gu");
-    ck(ACLRT_LAUNCH_KERNEL(k_silu_w)(1, ch.st, ch.d_yall, scr + UP_WV, ch.d_hall), "silu_w");
-    ck(ACLRT_LAUNCH_KERNEL(k_qx8)(8, ch.st, ch.d_hall, ch.d_hrep, ch.d_haux, FFE_), "qx8 h");
+    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + UP_TGU, ch.d_xrep, ch.d_xaux, ch.d_yall, 512, D_, ch.d_flag, 0, 0), "w8gu2");
+    ck(ACLRT_LAUNCH_KERNEL(k_silu_qx8)(4, ch.st, ch.d_yall, scr + UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux), "silu_qx8");
     ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8sp)(8, ch.st, ch.d_w, scr + UP_TDN, ch.d_hrep, ch.d_haux, ch.d_y, D_, FFE_, ch.d_flag, 0, done_seq), "w8sp");
 }
 
@@ -150,7 +173,7 @@ std::atomic<bool> G_stop{false};
 std::atomic<int> G_moe_cnt{0}; // 本 token 将发布的 moe 层数
 int G_slots_sh[TOPK_N];
 float G_wv_sh[TOPK_N];
-float G_x32_sh[D_];
+const float* G_x32_sh = nullptr; // 指向 GPU k_route_top 直写的映射 pinned x32 (层奇偶双缓冲)
 std::vector<std::thread> G_workers;
 
 void worker_main(int c) {
@@ -182,9 +205,10 @@ void start_token(int moe_cnt) {
     G_collect.store(0, std::memory_order_relaxed);
     G_tok_gen.fetch_add(1, std::memory_order_release);
 }
-void publish(int m, const int* slots, const float* wv) { // x32 由 main 提前写进 G_x32_sh
+void publish(int m, const int* slots, const float* wv, const float* x32) {
     memcpy(G_slots_sh, slots, sizeof(G_slots_sh));
     memcpy(G_wv_sh, wv, sizeof(G_wv_sh));
+    G_x32_sh = x32;
     G_pub.store(m, std::memory_order_release);
 }
 void wait_layer(int m) { while (G_collect.load(std::memory_order_acquire) < NCHIP * (m + 1)) {} }

@@ -1,0 +1,8 @@
+# NPU 链路分段计时: glm_npu_bench 包装 (需先 source CANN set_env.sh)
+import ctypes, sys
+LOCAL = '/root/local_llm/models/glm53_local'
+lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
+chip = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+iters = int(sys.argv[2]) if len(sys.argv) > 2 else 200
+lib.glm_npu_bench(chip, iters)

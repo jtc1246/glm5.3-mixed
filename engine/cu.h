@@ -54,6 +54,12 @@ void* alloc_pinned(size_t bytes) {
     return p;
 }
 
+CUdeviceptr devptr(void* pinned) { // 映射 pinned 的设备侧指针 (kernel 零拷贝直读/直写, DMA+自旋体系)
+    CUdeviceptr p;
+    ck(cuMemHostGetDevicePointer(&p, pinned, 0), "cuMemHostGetDevicePointer");
+    return p;
+}
+
 void h2d(CUdeviceptr dst, const void* src, size_t bytes) { ck(cuMemcpyHtoDAsync(dst, src, bytes, G_stream), "cuMemcpyHtoDAsync"); }
 void d2h(void* dst, CUdeviceptr src, size_t bytes) { // 同步: 返回时数据已到 dst
     ck(cuMemcpyDtoHAsync(dst, src, bytes, G_stream), "cuMemcpyDtoHAsync");

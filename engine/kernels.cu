@@ -27,6 +27,86 @@ template <int NTHR> __device__ __forceinline__ float block_sum(float v, float* r
     return s;
 }
 
+__device__ __forceinline__ uint16_t ld16(const uint8_t* p) { return *(const uint16_t*)p; }
+
+__device__ __forceinline__ void b4h(uint32_t v, half2 off, half2* w) { // v 的 4 字节小整数拼成 half 1024+b 再减 off, 精确整数 (qwen_cuda 同款)
+    uint32_t lo = __byte_perm(v, 0x64646464u, 0x5140), hi = __byte_perm(v, 0x64646464u, 0x5342);
+    w[0] = __hsub2(*(half2*)&lo, off);
+    w[1] = __hsub2(*(half2*)&hi, off);
+}
+
+__device__ __forceinline__ void scale_min_k4_bl(uint4 hd, int j, float& d1, float& m1) { // 无分支 scale/min: hd = 超块前 16B, 字节并行解 6bit 再选
+    uint32_t s = j < 4 ? hd.y & 0x3F3F3F3Fu : (hd.w & 0x0F0F0F0Fu) | ((hd.y >> 2) & 0x30303030u);
+    uint32_t m = j < 4 ? hd.z & 0x3F3F3F3Fu : ((hd.w >> 4) & 0x0F0F0F0Fu) | ((hd.z >> 2) & 0x30303030u);
+    int b = (j & 3) * 8;
+    d1 = __half2float(__ushort_as_half((uint16_t)hd.x)) * (float)((s >> b) & 0xFF);
+    m1 = __half2float(__ushort_as_half((uint16_t)(hd.x >> 16))) * (float)((m >> b) & 0xFF);
+}
+
+__device__ __forceinline__ const uint8_t* q8_grp(const uint8_t* row, int sb) { return row + (size_t)sb * 272; } // Q8_0 重排后布局 (k_repack_q8): 每 8 块一组 272B
+
+// qwen 系 decode gemv 行内积: 每 lane 一个 32 元素子块, 每轮 4 个超块; fp16 内积 (量化整数 half 精确),
+// q4_K 把 scale/min 提出子块: d1·Σ(q·x) − m1·Σx, 每 4 项转 f32 防溢出; q8_0 是 w=q·d 再乘 x, 每 8 个乘积 half 累加后转 f32。要求 k % 1024 == 0
+template <bool Q8> __device__ __forceinline__ float gemv2_row(const uint8_t* wr, int k, const __half* x, int sb0, int sb1) { // 处理超块 [sb0, sb1)
+    int lane = threadIdx.x & 31, j = lane & 7;
+    (void)k;
+    float acc = 0;
+#pragma unroll 2
+    for (int sb = sb0 + (lane >> 3); sb < sb1; sb += 4) {
+        half2 w[16];
+        float d1 = 0, m1 = 0;
+        if constexpr (Q8) {
+            const uint8_t* b = q8_grp(wr, sb);
+            half2 d = __half2half2(__ushort_as_half(ld16(b + 256 + j * 2)));
+            uint4 qa = *(const uint4*)(b + j * 16), qb = *(const uint4*)(b + 128 + j * 16);
+            uint32_t qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+            const half2 off = __float2half2_rn(1152.0f); // int8 异或 0x80 后是 q+128
+#pragma unroll
+            for (int i = 0; i < 8; i++) {
+                b4h(qv[i] ^ 0x80808080u, off, w + 2 * i);
+                w[2 * i] = __hmul2(w[2 * i], d), w[2 * i + 1] = __hmul2(w[2 * i + 1], d);
+            }
+        } else {
+            const uint8_t* b = wr + (size_t)sb * 144;
+            uint4 hd = *(const uint4*)b;
+            scale_min_k4_bl(hd, j, d1, m1);
+            const uint4* qp = (const uint4*)(b + 16 + 32 * (j >> 1)); // 子块 2g/2g+1 共用 32B: 低/高 4 位
+            uint4 qa = qp[0], qb = qp[1];
+            uint32_t qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
+            int sh = (j & 1) * 4;
+            const half2 off = __float2half2_rn(1024.0f);
+#pragma unroll
+            for (int i = 0; i < 8; i++) b4h((qv[i] >> sh) & 0x0F0F0F0Fu, off, w + 2 * i);
+        }
+        const uint4* xa = (const uint4*)(x + sb * 256 + j * 32);
+        half2 xv[16];
+#pragma unroll
+        for (int i = 0; i < 4; i++) {
+            uint4 v = xa[i];
+            xv[4 * i] = *(half2*)&v.x, xv[4 * i + 1] = *(half2*)&v.y, xv[4 * i + 2] = *(half2*)&v.z, xv[4 * i + 3] = *(half2*)&v.w;
+        }
+        float ps[4];
+#pragma unroll
+        for (int c = 0; c < 4; c++) {
+            half2 s2 = __hmul2(w[4 * c], xv[4 * c]);
+            s2 = __hfma2(w[4 * c + 1], xv[4 * c + 1], s2);
+            s2 = __hfma2(w[4 * c + 2], xv[4 * c + 2], s2);
+            s2 = __hfma2(w[4 * c + 3], xv[4 * c + 3], s2);
+            if constexpr (Q8) ps[c] = __half2float(__hadd(__low2half(s2), __high2half(s2)));
+            else ps[c] = __low2float(s2) + __high2float(s2);
+        }
+        if constexpr (Q8) {
+            acc += (ps[0] + ps[1]) + (ps[2] + ps[3]);
+        } else {
+            half2 sx = __hadd2(xv[0], xv[1]);
+#pragma unroll
+            for (int i = 2; i < 16; i++) sx = __hadd2(sx, xv[i]);
+            acc += d1 * ((ps[0] + ps[1]) + (ps[2] + ps[3])) - m1 * (__low2float(sx) + __high2float(sx));
+        }
+    }
+    return warp_sum(acc);
+}
+
 // ggml BlockQ4K: d(fp16) dmin(fp16) scales[12] qs[128]; 256 值/超块
 __device__ __forceinline__ void scale_min_k4(const uint8_t* q, int j, float& d6, float& m6) {
     if (j < 4) {
@@ -89,6 +169,66 @@ __global__ void __launch_bounds__(128) k_gemv_q4k(const uint8_t* W, uint64_t rb,
 }
 
 
+// qwen 系 gemv: block 64 = 2 warp 各一行, 寄存器上限让全部 block 一波驻留
+__global__ void __launch_bounds__(64, 18) k_gemv2_q4k(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, float* y) {
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float acc = gemv2_row<false>(W + (size_t)row * rb, k, x, 0, k / 256);
+    if ((threadIdx.x & 31) == 0) y[row] = acc;
+}
+
+__global__ void __launch_bounds__(64, 18) k_gemv2_q8(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, float* y) {
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float acc = gemv2_row<true>(W + (size_t)row * rb, k, x, 0, k / 256);
+    if ((threadIdx.x & 31) == 0) y[row] = acc;
+}
+
+// split-k 版 (小 n 矩阵 block 不足以填满 SM 时): block 128 = 4 warp 对同一行按 k 切 4 段, smem 定序合并; 要求超块数是 4 的倍数
+__global__ void __launch_bounds__(128, 9) k_gemv2_q4k_sk(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, float* y) {
+    __shared__ float red[4];
+    int row = blockIdx.x, wp = threadIdx.x >> 5, c = k / 1024;
+    if (row >= n) return;
+    float acc = gemv2_row<false>(W + (size_t)row * rb, k, x, wp * c, (wp + 1) * c);
+    if ((threadIdx.x & 31) == 0) red[wp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) y[row] = (red[0] + red[1]) + (red[2] + red[3]);
+}
+
+// split-k + 两个同输入矩阵行拼接 (q_a + kv_a)
+__global__ void __launch_bounds__(128, 9) k_gemv2_q4k_sk2(const uint8_t* W1, uint64_t rb1, int n1, float* y1, const uint8_t* W2, uint64_t rb2, int n2, float* y2, int k, const __half* x) {
+    __shared__ float red[4];
+    int row = blockIdx.x, wp = threadIdx.x >> 5, c = k / 1024;
+    if (row >= n1 + n2) return;
+    const uint8_t* wr = row < n1 ? W1 + (size_t)row * rb1 : W2 + (size_t)(row - n1) * rb2;
+    float acc = gemv2_row<false>(wr, k, x, wp * c, (wp + 1) * c);
+    if ((threadIdx.x & 31) == 0) red[wp] = acc;
+    __syncthreads();
+    if (threadIdx.x == 0) (row < n1 ? y1[row] : y2[row - n1]) = (red[0] + red[1]) + (red[2] + red[3]);
+}
+
+// 两个同输入 q4_K 矩阵一次 launch (q_a + kv_a, 行拼接), 小矩阵合并摊发射/提占用
+__global__ void __launch_bounds__(64, 18) k_gemv2_q4k2(const uint8_t* W1, uint64_t rb1, int n1, float* y1, const uint8_t* W2, uint64_t rb2, int n2, float* y2, int k, const __half* x) {
+    int row = blockIdx.x * 2 + (threadIdx.x >> 5);
+    const uint8_t* wr = row < n1 ? W1 + (size_t)row * rb1 : W2 + (size_t)(row - n1) * rb2;
+    if (row >= n1 + n2) return;
+    float acc = gemv2_row<false>(wr, k, x, 0, k / 256);
+    if ((threadIdx.x & 31) == 0) (row < n1 ? y1[row] : y2[row - n1]) = acc;
+}
+
+// Q8_0 行内原地重排成 272B 组布局 (q8_grp 读取用), 加载时一次; grid 行数, 动态 smem = 行字节数 (qwen k_repack 的 q8_0 分支)
+__global__ void __launch_bounds__(256) k_repack_q8(uint8_t* W, uint64_t rb) {
+    extern __shared__ uint8_t old[];
+    uint8_t* row = W + (size_t)blockIdx.x * rb;
+    for (int p = threadIdx.x; p < (int)rb; p += 256) old[p] = row[p];
+    __syncthreads();
+    for (int p = threadIdx.x; p < (int)rb; p += 256) {
+        int g = p / 272, r = p % 272;
+        int src = r < 256 ? (g * 8 + (r & 127) / 16) * 34 + 2 + (r / 128) * 16 + (r & 15) : (g * 8 + (r - 256) / 2) * 34 + (r & 1);
+        row[p] = old[src];
+    }
+}
+
 // q4_K 整块 dequant 到 f16 (用于 kv_b 常驻): out[n][k]
 __global__ void __launch_bounds__(128) k_dq_q4k_f16(const uint8_t* W, uint64_t rb, int k, int n, __half* out) {
     int row = blockIdx.x;
@@ -116,6 +256,34 @@ __global__ void __launch_bounds__(128) k_gemv_f16(const __half* W, int k, int n,
     const __half* r = W + (uint64_t)row * k;
     float acc = 0;
     for (int i = lane; i < k; i += 32) acc += __half2float(r[i]) * __half2float(x[i]);
+    acc = warp_sum(acc);
+    if (lane == 0) y[row] = acc;
+}
+
+// lm_head 加载时量化成 ggml Q8_0 (34B 块: fp16 d + 32 int8), 语义同 quantize_row_q8_0_ref (f32 d 量化, fp16 d 存储); 每 warp 一块
+__global__ void __launch_bounds__(128) k_quant_q8_0(const __half* w, uint8_t* out) {
+    uint64_t g = (uint64_t)blockIdx.x * 4 + (threadIdx.x >> 5);
+    int lane = threadIdx.x & 31;
+    float v = __half2float(w[g * 32 + lane]);
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    float d = a / 127.0f;
+    float id = d ? 1.0f / d : 0.0f;
+    uint8_t* blk = out + g * 34;
+    if (lane == 0) *(__half*)blk = __float2half(d);
+    blk[2 + lane] = (uint8_t)(int8_t)roundf(v * id);
+}
+
+// y[n] f32 = W(Q8_0 [n][k/32 块]) @ x f16 (lm_head); 每 warp 一行, 每迭代一块 (lane 对应块内元素)
+__global__ void __launch_bounds__(128) k_gemv_q8_0(const uint8_t* W, int k, int n, const __half* x, float* y) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= n) return;
+    const uint8_t* r = W + (uint64_t)row * (k / 32) * 34;
+    float acc = 0;
+    for (int b = 0; b < k / 32; b++) {
+        const uint8_t* blk = r + b * 34;
+        acc += __half2float(*(const __half*)blk) * (float)(int)(int8_t)blk[2 + lane] * __half2float(x[b * 32 + lane]);
+    }
     acc = warp_sum(acc);
     if (lane == 0) y[row] = acc;
 }
@@ -225,6 +393,52 @@ __global__ void __launch_bounds__(128) k_gemv_w4a8(const uint32_t* P, const uint
     if (lane == 0) y[row] = (acc_flag ? y[row] : 0.0f) + wgt * acc;
 }
 
+// 路由 top8 + x f32 转换, 直写映射 pinned, 布局 [x32 k个f32][idx 8xi32][w 8xf32][seq i32], CPU 自旋尾字 (消灭显式 d2h)
+__global__ void __launch_bounds__(256) k_route_top(const float* scores, const float* bias, const __half* xh, int k, float* out, int seq, float route_scale) {
+    __shared__ float s[256], key[256];
+    __shared__ int ridx[256], top[8];
+    int tid = threadIdx.x;
+    float sv = 1.0f / (1.0f + expf(-scores[tid]));
+    s[tid] = sv;
+    key[tid] = sv + bias[tid];
+    for (int i = tid; i < k; i += 256) out[i] = __half2float(xh[i]);
+    __syncthreads();
+    for (int r = 0; r < 8; r++) { // 树形 argmax x8, 平局取小 idx (与参考 stable argsort 一致)
+        ridx[tid] = tid;
+        __syncthreads();
+        for (int off = 128; off > 0; off >>= 1) {
+            if (tid < off) {
+                int a = ridx[tid], b = ridx[tid + off];
+                if (key[b] > key[a] || (key[b] == key[a] && b < a)) ridx[tid] = b;
+            }
+            __syncthreads();
+        }
+        if (tid == 0) top[r] = ridx[0];
+        if (tid == ridx[0]) key[tid] = -1e30f;
+        __syncthreads();
+    }
+    if (tid == 0) {
+        float wsum = 1e-20f;
+        for (int r = 0; r < 8; r++) wsum += s[top[r]];
+        int* oi = (int*)(out + k);
+        for (int r = 0; r < 8; r++) {
+            oi[r] = top[r];
+            out[k + 8 + r] = s[top[r]] / wsum * route_scale;
+        }
+        __threadfence_system();
+        *(volatile int*)(out + k + 16) = seq;
+    }
+}
+
+__global__ void k_copyf(float* dst, const float* src, int n) { // 设备 -> 映射 pinned 合并写 (替代同步 d2h)
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) dst[i] = src[i];
+}
+
+__global__ void k_flag(int* dst, int seq) { // 流序尾字: 前序 kernel 完成后写 seq 到映射 pinned
+    __threadfence_system();
+    *(volatile int*)dst = seq;
+}
+
 __global__ void k_add(float* x, const float* a, int n) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] += a[i];
 }
@@ -255,16 +469,33 @@ __global__ void __launch_bounds__(32) k_rope(float* q, const float* kva, __half*
     cache_row[KV_LORA + lane + 32] = __float2half(x1 * c + x0 * s);
 }
 
-// q_comb[h][576] = [ W_uk[h]^T @ q_nope[h] (512) | q_rope[h] (64) ]; kvb: f16 [64*448][512]
-__global__ void __launch_bounds__(128) k_q_latent(const __half* kvb, const float* q, float* q_comb) {
-    int h = blockIdx.y, j = blockIdx.x * 128 + threadIdx.x;
-    if (j < KV_LORA) {
-        const __half* W = kvb + (uint64_t)h * KVB_ROW * KV_LORA;
-        float acc = 0;
-        for (int i = 0; i < QK_NOPE; i++) acc += __half2float(W[(uint64_t)i * KV_LORA + j]) * q[h * QK_HD + i];
-        q_comb[h * KV_DIM + j] = acc;
+// kv_b 的 k 部分 (每头前 192 行) 加载时解码+转置成 f16 [h][512][192] (q_latent 行主序读); 磁盘仍 q4_K 不动
+__global__ void __launch_bounds__(128) k_dq_kvb_t(const uint8_t* kvb, uint64_t rb, __half* out) {
+    int h = blockIdx.y, j = blockIdx.x;
+    int t = j & 255, c = t >> 6, b = t & 31, hi = (t >> 5) & 1;
+    for (int i = threadIdx.x; i < QK_NOPE; i += 128) {
+        const uint8_t* blk = kvb + ((uint64_t)h * KVB_ROW + i) * rb + (j >> 8) * 144;
+        float d = h2f(*(const uint16_t*)blk), dmin = h2f(*(const uint16_t*)(blk + 2));
+        float d6, m6;
+        scale_min_k4(blk + 4, t >> 5, d6, m6);
+        int qv = (blk[16 + c * 32 + b] >> (4 * hi)) & 0xF;
+        out[((uint64_t)h * KV_LORA + j) * QK_NOPE + i] = __float2half(d * d6 * qv - dmin * m6);
     }
-    if (blockIdx.x == 0 && threadIdx.x < ROPE) q_comb[h * KV_DIM + KV_LORA + threadIdx.x] = q[h * QK_HD + QK_NOPE + threadIdx.x];
+}
+
+// q_comb[h][576] = [ W_uk[h]^T @ q_nope[h] (512) | q_rope[h] (64) ]; wt = 转置 f16 [h][512][192], k=192 行太短, 半 warp 一行 + half2 载入
+__global__ void __launch_bounds__(128) k_q_latent(const __half* wt, const float* q, float* q_comb) {
+    int gr = blockIdx.x * 8 + ((threadIdx.x >> 5) << 1) + ((threadIdx.x & 31) >> 4), l16 = threadIdx.x & 15;
+    int h = gr >> 9, j = gr & 511;
+    const __half* r = wt + (uint64_t)gr * QK_NOPE;
+    float acc = 0;
+    for (int i = l16 * 2; i < QK_NOPE; i += 32) {
+        float2 wv = __half22float2(*(const half2*)(r + i));
+        acc += wv.x * q[h * QK_HD + i] + wv.y * q[h * QK_HD + i + 1];
+    }
+    for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, 16);
+    if (l16 == 0) q_comb[h * KV_DIM + j] = acc;
+    if (l16 == 1 && j < ROPE) q_comb[h * KV_DIM + KV_LORA + j] = q[h * QK_HD + QK_NOPE + j]; // rope 段透传
 }
 
 // 全注意力 (里程碑1, ctx<=2048 与 DSA 等价): 每 block 一个头; smem: q[576] + scores[n_tok]
@@ -305,12 +536,24 @@ __global__ void __launch_bounds__(128) k_attn(const __half* cache, const float* 
     }
 }
 
-// attn_out[h*256+r] f16 = W_uv[h] 第 r 行 (kvb 行 h*448+192+r) @ o_latent[h]
-__global__ void __launch_bounds__(128) k_attn_uv(const __half* kvb, const float* o_latent, __half* attn_out) {
+// attn_out[h*256+r] f16 = W_uv[h] 第 r 行 (kvb 行 h*448+192+r) @ o_latent[h]; kvb 原位 q4_K, 每 warp 一行
+// 权重解码过 f16 一轮再乘 (与 f16 常驻版逐位一致), 每 lane 固定 8 连续元素 x2 超块
+__global__ void __launch_bounds__(128) k_attn_uv(const uint8_t* kvb, uint64_t rb, const float* o_latent, __half* attn_out) {
     int h = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const __half* row = kvb + ((uint64_t)h * KVB_ROW + QK_NOPE + r) * KV_LORA;
+    const uint8_t* row = kvb + ((uint64_t)h * KVB_ROW + QK_NOPE + r) * rb;
+    int j = lane >> 2, t0 = j * 32 + (lane & 3) * 8, c = t0 >> 6, hi = (t0 >> 5) & 1;
+    int qoff = 16 + c * 32 + (t0 & 31);
     float acc = 0;
-    for (int j = lane; j < KV_LORA; j += 32) acc += __half2float(row[j]) * o_latent[h * KV_LORA + j];
+    for (int sb = 0; sb < KV_LORA / 256; sb++) {
+        const uint8_t* blk = row + sb * 144;
+        float d = h2f(*(const uint16_t*)blk), dmin = h2f(*(const uint16_t*)(blk + 2));
+        float d6, m6;
+        scale_min_k4(blk + 4, j, d6, m6);
+        uint64_t qv = *(const uint64_t*)(blk + qoff) >> (4 * hi);
+        const float* x = o_latent + h * KV_LORA + sb * 256 + t0;
+#pragma unroll
+        for (int p = 0; p < 8; p++) acc += __half2float(__float2half(d * d6 * (float)(int)((qv >> (8 * p)) & 0xF) - dmin * m6)) * x[p];
+    }
     acc = warp_sum(acc);
     if (lane == 0) attn_out[h * V_HD + r] = __float2half(acc);
 }

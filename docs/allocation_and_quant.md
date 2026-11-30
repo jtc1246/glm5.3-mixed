@@ -36,7 +36,7 @@
 | indexer | FP8 原生 | 仅 0.20GB, 不值得动; 索引选择是离散输出, 保原生最稳 |
 | gate / norm | bf16 / f32 原样 | 路由敏感, 绝对不动 (K3.1 调研结论同) |
 | embed | bf16 | lookup 只读 1 行, 无带宽压力 |
-| lm_head | W8 (int8, I8F 路径) | qwen 已验证; 0.95GB 读数减半 |
+| lm_head | **Q8_0 (ggml 标准块, 加载时从 fp16 转)** | 读数 1.90→1.01GB; 实测 int8 分组敏感度低 (g128/g32/g16 logits 误差 0.65%/0.54%/0.47%), 取 Q8_0 对齐 llama.cpp 系; CUDA 侧原则: 除专家 w4a8 (与 NPU 一致) 外都用 llama.cpp 系格式 |
 | KV cache | **q8: 每维 1 字节 (fp8 e4m3 或 int8+per-token scale, 二选一), 576B/层/token** | ⚠️ 官方 quantization_config **只量化了权重**, KV 存储精度是运行时自选项, 不是模型自带的; bf16 (1152B) 在 1M 下要 94GB 根本放不下, q8 是 1M 的前提, 精度必须 POC 验证 (MLA fp8 KV 有 vLLM/SGLang 先例) |
 | indexer key cache | fp8 (128B/层/token) | indexer 打分对 key 只做 ReLU 点积, 本身就是粗筛 |
 | 激活 | NPU 入口 A8 (per-token g128 int8), 芯间/host 中转 bf16 partial | qwen v4 已验证 |
@@ -121,7 +121,8 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 
 **切分 (硬耦合约束: 每芯 gate/up 行数 = down 的 k 切片 = 必须 256 的倍数 → 8 芯强制均分)**:
 - gate+up 堆叠 [512 行, k=6144]/专家/芯 (芯 c 取行 c*256..+256), down [6144 行, k=256] (列切 c*256..+256)
-- 布局: 复用 qwen repack.h pack_w8_16rows 原封不动 (Pollard nibble 本就是 q+8); gu 每核 64 行 NI=4 SP=24, down 每核 768 行 3 块 NI=16 SP=1
+- 布局: 复用 qwen repack.h pack_w8_16rows 原封不动 (Pollard nibble 本就是 q+8); 磁盘 npu_packed 格式固化为 gu 每核 64 行 NI=4 SP=24, down 每核 768 行 3 块 NI=16 SP=1 (**权重文件除改量化位数外绝对不再重写**)
+- **2026-11-30 kernel 侧 gu 改 NI=16** (k_gemm_w8gu2 每核独吞一个专家, 2 块 x256 行): NI=4 的小块 And/drain/mmad 发射开销把 gemm 压到 ~107GB/s, NI=16 实测 180GB/s (贴顺序理想 182)。磁盘不动, load_blob 加载时做 ni4→ni16 纯字节置换 (gu 段 2KB/128B/256B 粒度 memcpy, down 原样), 置换藏进读盘, init 仅 +1s; 以后 kernel 布局再变也只改置换函数
 - **离线 repack** (engine/repack_npu.cpp, 32 线程 12s/层): npu_packed/chip{0..7}.bin, 每芯每层 244 专家 x [gu 1720320B][down 860160B]; 独立 python 解码器 300 点抽查 + W2 公式全过 (test_repack.py)
 
 **芯上 dataflow (每层每芯)**: 收 qx8 量化的 x (k=6144, host/GPU 量化一次广播, GPU 与 NPU 喂同一份保证一致) → 8 个激活专家各一次 gu gemv (k_gemm_w8d n=512) → silu_mul + 乘路由权重 w_e 写入 h_all[e*256..] → **k_qx8(h_all, k=2048)** (解决单专家 h=256 不满足 %512 的问题) → **down 组合 gemv**: 每个 sp 恰好 = 一个专家的完整 down 切片 (k=256→SP=1), kernel 加 per-sp 指针表 (k_gemm_w8d 手术改: sp 基址查表), 一次 launch 算完 8 个专家的 partial y[6144] 之和 → 回传 host 归约。gate/up 同理可加 per-row-block 指针表合并 8 专家为一次 launch (选中专家动态)。
@@ -131,8 +132,12 @@ kv_b 若需回退 FP8 (+1.4GB), 从 KV 余量里扣 (仍宽裕)。
 
 - **里程碑1** (GPU 单设备+盘流式): 端到端跑通, 1.5-2s/token, 逐层 numpy 对照 ~1e-5
 - **里程碑2 v1** (专家上 8 芯 NPU, 同步调度): 100ms/token; **v2** (worker 预下发流水 + q4k kernel 优化 + NPU 链 5 kernel): **39ms/token ≈ 26 tok/s**
-- 当前分解: GPU attn 15.5ms (q4k ~850GB/s 仍有 ~30% 空间 + 小 kernel 开销 ~4ms) + route 3.1 + NPU 16.7 (内存地板 8.3 + 每层 ~110µs 调度/传输) + 归约 0.8 + misc ~3
-- 与预算 (§5 的 18-20ms) 的差距全在 kernel 成熟度与每层开销, 结构无误; 路线: attn 用 qwen 级 kernel → 6-8ms, NPU 每层开销 → 60µs, route GPU topk, 小 kernel 融合
+- **v3 (2026-11-30, NPU 链优化)**: gu NI=16 每核独吞一专家 (见 §4.5) + k_silu_qx8 融合 (silu+h 量化一个 kernel, h 不走 GM 往返, 10.1→5.6µs) → 单芯每层链 213.5→**158µs** (微基准 tests/npu_gemm_var, 合成数据与真权重一致), e2e **34ms/token ≈ 29 tok/s**, 等npu 16.7→12.8ms。否决项: 流尾 aclrtMemcpyAsync d2h / 独立流异步上传 — 310P async 拷贝走慢路径每批 +240µs; 单次上传铃嵌尾字 — 单 DMA 内写序无保证, 省 6µs 不值得冒静默撕裂风险。w8sp 44µs 已贴顺序理想 (43.7) 不动
+- **v4 (2026-11-30, CUDA 侧)**: **32ms/token ≈ 31 tok/s**。① GPU↔CPU 全面改 DMA+自旋 (消灭热路径所有 cuMemcpy/stream sync): k_route_top 融合 sigmoid+bias+top8+x f32 转换直写映射 pinned+尾字 (层奇偶双缓冲), k_add 零拷贝直读 G_red, logits 走 k_copyf+k_flag; 实测教训: **route 3.1ms 里大部分其实是同步点在"顺便"消化 GPU attention 积压的执行时间, 删显式传输本身只省 ~0.5ms** (route→2.2); ② kv_b 读数减半: uv 段 q4k 原位解码 (warp-per-row, 2.1→1.1ms), q_latent 段 k=192 列访问不适合原位解码 (直接解 6.6ms、行扫描 4.1ms 都更慢), 最终加载时解码+转置成 f16 [h][512][192] 行主序 (1.9→1.5ms, 常驻 2.35→0.98GB); ③ lm_head 加载时转 **ggml Q8_0** (磁盘 fp16 不动; GPU 量化 kernel 与 quantize_row_q8_0_ref 逐字节一致, test_lmq8.py 用 gguf-py 官方解码器交叉验证; 读数 1.9→1.01GB, −0.6ms)。净释放显存 ~2.3GB 给 KV 预算
+- **v5 (2026-11-30, gemv 换 qwen 系)**: **31ms/token ≈ 32 tok/s**。移植 qwen_cuda 的 decode gemv (k_gemv2_q4k/q8: 每 lane 一个 32 元素子块每轮 4 超块、uint4 大载入、无分支 scale 解包、**fp16 内积** (量化整数 half 精确, scale/min 提出子块 d1·Σqx−m1·Σx), block 64 + launch_bounds(64,18) 全驻留); lm_head Q8_0 加载后 k_repack_q8 行内重排成 272B 组 (16B 对齐 uint4 读, test_lmq8 含置换逐字节验证); q_a+kv_a 同输入合并一次 launch; q_latent 半 warp 一行。fp16 内积符合 §3 "llama.cpp 系格式 + fp16 计算" 的既定语义, test_layer 误差 4e-4→1e-3 级 (阈 5e-3)
+- **带宽达成率结论 (2026-11-30, GLM_PROF=3 逐 kernel 实测, 30ms/token)**: gemv 本身已贴墙 — qa+kva ~1000, qb ~1140, o_proj (split-k 后) ~1135 GB/s (峰 1338, 达成率 75-85% 与 NPU 同级); 早前"三连 660GB/s"是把 add_norm/norm (单 block 串行 ~7µs/层) 和发射间隙算进分母的测量错误。split-k (k_gemv2_q4k_sk: 每行 4 warp 按 k 切段 smem 定序合并) 对 o_proj 有效 (4.2→3.9ms), 对 qa+kva 无效 (本就饱和, 保留无害)
+- 当前分解 (短 ctx 30ms): attn ~12.5 (gemv 合计 ~9.3 已饱和 + 每层 3 个单 block norm ~7µs + core 2.0/rope 0.7 纯发射 + uv 1.1 解码 ALU 瓶颈) + route 2.2 + 等NPU 13.5 + 归约 0.6 + misc ~1.7
+- 剩余路线 (带宽已到头, 全是发射/串行开销): ① 每层 ~11 次 kernel 的间隙与单 block norm (~3ms) → 融合或整 token CUDA Graph; ② uv 解码 ILP (~0.6ms); ③ NPU 链 158µs/层融 kernel (~2ms); 全做约 24-25ms→接近预算
 - 运行: `source CANN set_env.sh && python -u glm_chat.py "问题"` (GLM_NPU=0 回退盘流式, GLM_PROF=1/2 相位分解)
 
 ## 5. decode 单流时间预算 (v9 doorbell 单价标定)
