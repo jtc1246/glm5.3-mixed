@@ -12,7 +12,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
-#include "../vendor/qwen_npu/repack.h" // 自 qwen3.8_27b_reference/qwen_npu 原样 vendor (310P W4A8 pack)
+#include "repack.h" // 自 qwen3.8_27b_reference/qwen_npu 原样复制 (310P W4A8 pack)
 
 using std::vector;
 
