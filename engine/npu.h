@@ -1,12 +1,17 @@
 #ifndef GLM_NPU_H
 #define GLM_NPU_H
 
-// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_qx8g(x,带铃) -> k_gemm_w8gu2(每核独吞一专家) -> k_silu_qx8(融合) -> k_gemm_w8sp -> done
+// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_gemm_w8gu2(带铃, 每核独吞一专家) -> k_silu_qx8(融合) -> k_gemm_w8sp -> done
+// x 的 qx8 量化在 CPU (照搬 qwen host_norm_push 思路), 上传即 [xrep|xaux]; 片上不跑任何 x 侧向量 kernel
+// (2026-11-30 实测否决整层融合: GM 屏障 x3 比 kernel 边界更贵, 融合链 175µs vs 分链 158µs; 预入队+FAST_LAUNCH 边界仅 ~5-7µs)
 // 权重 = repack_npu 产出的 chip{c}.bin; 专家地址动态 -> kernel 从 GM 表取偏移 (host 敲铃前写好)
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdint>
+#include <immintrin.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -32,8 +37,70 @@ const uint64_t GU_BYTES = 1720320, DN_BYTES = 860160, EXP_BYTES = GU_BYTES + DN_
 const int N_NPU_EXP = 244, GPU_PER_LAYER = 12;
 const uint64_t LAYER_BYTES = (uint64_t)N_NPU_EXP * EXP_BYTES;
 const int D_ = 6144, FFE_ = 2048;
-// 合并上传 scratch 布局 (字节偏移)
-const int UP_X = 0, UP_TGU = D_ * 4, UP_TDN = UP_TGU + 64, UP_WV = UP_TDN + 64, UP_TOTAL = UP_WV + 32;
+// 合并上传 scratch 布局 (字节偏移): x 由 CPU 预量化 (照搬 qwen qx8_cpu), 上传 [xrep 4 副本][xaux 3 段] 而非 f32 原文
+const int XREP_B = 4 * D_, XAUX_B = (D_ / 128) * 8 * 3 * 4, REPAUX_B = XREP_B + XAUX_B;
+const int UP_XREP = 0, UP_XAUX = XREP_B, UP_TGU = REPAUX_B, UP_TDN = UP_TGU + 64, UP_WV = UP_TDN + 64, UP_TOTAL = UP_WV + 32;
+
+// 与 k_qx8/k_qx8g 同算法/同布局的 CPU 版 (照搬 qwen_npu/qwen.cpp): rep = 4 份旋转副本, aux = [sx|tt|nc2] 各 [KS][8] 复制
+void qx8_cpu(const float* x, int k, uint8_t* rep, float* aux) {
+    int KS = k / 128;
+    uint8_t xu[8704];
+    for (int g = 0; g < KS; g++) {
+        float amax = 1e-30f;
+        for (int i = 0; i < 128; i++) amax = std::max(amax, std::fabs(x[g * 128 + i]));
+        float sx = amax * (1.0f / 127.0f), inv = 127.0f / amax;
+        float sum = 0; // 整数和 <= 255*128, f32 精确
+        for (int i = 0; i < 128; i++) {
+            int q = (int)lrintf(x[g * 128 + i] * inv) + 128;
+            xu[g * 128 + i] = (uint8_t)q;
+            sum += q;
+        }
+        float tt = (sum - 16384.0f) * -8.0f * sx; // -8*Sx*sx (运算顺序与 kernel 一致)
+        for (int j = 0; j < 8; j++) {
+            aux[g * 8 + j] = sx;
+            aux[KS * 8 + g * 8 + j] = tt;
+            aux[2 * KS * 8 + g * 8 + j] = -128.0f * sx;
+        }
+    }
+    for (int c = 0; c < 4; c++) // 旋转副本: 组 g 的 128B 放在副本 g%4 的 512*(g/4) 处
+        for (int j = 0; j < KS / 4; j++) memcpy(rep + (size_t)c * k + j * 512, &xu[(4 * j + c) * 128], 128);
+}
+
+bool G_avx512 = __builtin_cpu_supports("avx512f");
+
+// 与 qx8_cpu 逐字节一致的 AVX512 版 (照搬 qwen; cvtps_epi32 的 RINT 就是 ties-even, 同 lrintf; 整数和精确)
+__attribute__((target("avx512f"))) void qx8_avx512(const float* x, int k, uint8_t* rep, float* aux) {
+    int KS = k / 128;
+    uint8_t xu[8704];
+    for (int g = 0; g < KS; g++) {
+        const float* xg = x + g * 128;
+        __m512 vm = _mm512_setzero_ps();
+        for (int j = 0; j < 128; j += 16) vm = _mm512_max_ps(vm, _mm512_abs_ps(_mm512_loadu_ps(xg + j)));
+        float amax = _mm512_reduce_max_ps(vm);
+        if (amax < 1e-30f) amax = 1e-30f;
+        float sx = amax * (1.0f / 127.0f), inv = 127.0f / amax;
+        __m512 vinv = _mm512_set1_ps(inv);
+        __m512i vsum = _mm512_setzero_si512(), v128 = _mm512_set1_epi32(128);
+        for (int j = 0; j < 128; j += 16) {
+            __m512i q = _mm512_add_epi32(_mm512_cvtps_epi32(_mm512_mul_ps(_mm512_loadu_ps(xg + j), vinv)), v128);
+            vsum = _mm512_add_epi32(vsum, q);
+            _mm_storeu_si128((__m128i*)(xu + g * 128 + j), _mm512_cvtepi32_epi8(q));
+        }
+        float tt = ((float)_mm512_reduce_add_epi32(vsum) - 16384.0f) * -8.0f * sx;
+        for (int j = 0; j < 8; j++) {
+            aux[g * 8 + j] = sx;
+            aux[KS * 8 + g * 8 + j] = tt;
+            aux[2 * KS * 8 + g * 8 + j] = -128.0f * sx;
+        }
+    }
+    for (int c = 0; c < 4; c++)
+        for (int j = 0; j < KS / 4; j++) memcpy(rep + (size_t)c * k + j * 512, &xu[(4 * j + c) * 128], 128);
+}
+
+void qx8_host(const float* x, int k, uint8_t* repaux) { // rep 与 aux 连续放置
+    if (G_avx512) qx8_avx512(x, k, repaux, (float*)(repaux + 4 * k));
+    else qx8_cpu(x, k, repaux, (float*)(repaux + 4 * k));
+}
 
 void ck(aclError r, const char* what) {
     if (r == ACL_SUCCESS) return;
@@ -45,7 +112,7 @@ struct Chip {
     aclrtContext ctx = nullptr;
     aclrtStream st = nullptr;
     void* d_w = nullptr; // 权重 blob (LAYER_BYTES * 75)
-    void *d_scr = nullptr, *d_xrep = nullptr, *d_xaux = nullptr, *d_yall = nullptr, *d_hall = nullptr, *d_hrep = nullptr, *d_haux = nullptr, *d_y = nullptr, *d_flag = nullptr;
+    void *d_scr = nullptr, *d_yall = nullptr, *d_hall = nullptr, *d_hrep = nullptr, *d_haux = nullptr, *d_y = nullptr, *d_flag = nullptr;
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
     float* y_pin = nullptr; // [D_] partial 回收 (pinned)
     int32_t* f_pin = nullptr; // doorbell 轮询读缓冲 (pinned, 512B)
@@ -112,8 +179,6 @@ void init(const char* dir) {
         ck(aclrtMalloc(&ch.d_w, LAYER_BYTES * N_MOE, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc blob");
         auto al = [&](void** p, size_t n) { ck(aclrtMalloc(p, n, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc"); ck(aclrtMemset(*p, n, 0, n), "Memset"); };
         al(&ch.d_scr, UP_TOTAL);
-        al(&ch.d_xrep, 4 * D_);
-        al(&ch.d_xaux, (uint64_t)(D_ / 128) * 8 * 3 * 4);
         al(&ch.d_yall, (uint64_t)TOPK_N * 512 * 4);
         al(&ch.d_hall, FFE_ * 4);
         al(&ch.d_hrep, 4 * FFE_);
@@ -132,20 +197,19 @@ void init(const char* dir) {
     G_npu_on = true;
 }
 
-// 入队一层的 kernel 链; gate=true 时层首挂门铃 (seq 为该层门铃号)
+// 入队一层的 kernel 链 (x 已由 CPU 预量化, 片上不跑 qx8g); 层首由 w8gu2 挂门铃
 void enqueue_layer(int c, int gate_seq, int done_seq) {
     Chip& ch = G_chips[c];
     char* scr = (char*)ch.d_scr;
-    ck(ACLRT_LAUNCH_KERNEL(k_qx8g)(8, ch.st, scr + UP_X, ch.d_xrep, ch.d_xaux, D_, ch.d_flag, gate_seq), "qx8g x");
-    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + UP_TGU, ch.d_xrep, ch.d_xaux, ch.d_yall, 512, D_, ch.d_flag, 0, 0), "w8gu2");
+    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + UP_TGU, scr + UP_XREP, scr + UP_XAUX, ch.d_yall, 512, D_, ch.d_flag, gate_seq, 0), "w8gu2");
     ck(ACLRT_LAUNCH_KERNEL(k_silu_qx8)(4, ch.st, ch.d_yall, scr + UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux), "silu_qx8");
     ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8sp)(8, ch.st, ch.d_w, scr + UP_TDN, ch.d_hrep, ch.d_haux, ch.d_y, D_, FFE_, ch.d_flag, 0, done_seq), "w8sp");
 }
 
-// host 侧: 填上传 staging 并 h2d + 敲铃. slots[i] = NPU 专家槽位 (0..243, GPU 命中填 0 且 w=0), wv = 路由权重
-void upload_ring(int c, int m, const int* slots, const float* wv, const float* x32, int gate_seq) {
+// host 侧: 填上传 staging 并 h2d + 敲铃. slots[i] = NPU 专家槽位 (0..243, GPU 命中填 0 且 w=0), wv = 路由权重, repaux = CPU 预量化的 [xrep|xaux]
+void upload_ring(int c, int m, const int* slots, const float* wv, const uint8_t* repaux, int gate_seq) {
     Chip& ch = G_chips[c];
-    memcpy(ch.pin + UP_X, x32, D_ * 4);
+    memcpy(ch.pin + UP_XREP, repaux, REPAUX_B);
     int64_t* tg = (int64_t*)(ch.pin + UP_TGU);
     int64_t* td = (int64_t*)(ch.pin + UP_TDN);
     for (int i = 0; i < TOPK_N; i++) {
@@ -173,7 +237,7 @@ std::atomic<bool> G_stop{false};
 std::atomic<int> G_moe_cnt{0}; // 本 token 将发布的 moe 层数
 int G_slots_sh[TOPK_N];
 float G_wv_sh[TOPK_N];
-const float* G_x32_sh = nullptr; // 指向 GPU k_route_top 直写的映射 pinned x32 (层奇偶双缓冲)
+const uint8_t* G_repaux_sh = nullptr; // 指向 main 预量化好的 [xrep|xaux]
 std::vector<std::thread> G_workers;
 
 void worker_main(int c) {
@@ -190,7 +254,7 @@ void worker_main(int c) {
         ch.seq = base + cnt;
         for (int m = 0; m < cnt; m++) {
             while (G_pub.load(std::memory_order_acquire) < m) {} // 等 main 发布本层数据 (热自旋)
-            upload_ring(c, m, G_slots_sh, G_wv_sh, G_x32_sh, base + m + 1);
+            upload_ring(c, m, G_slots_sh, G_wv_sh, G_repaux_sh, base + m + 1);
             while (!poll_done(c, base + m + 1)) {}
             ck(aclrtMemcpy(ch.y_pin, D_ * 4, ch.d_y, D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "worker d2h");
             G_collect.fetch_add(1, std::memory_order_release);
@@ -205,10 +269,10 @@ void start_token(int moe_cnt) {
     G_collect.store(0, std::memory_order_relaxed);
     G_tok_gen.fetch_add(1, std::memory_order_release);
 }
-void publish(int m, const int* slots, const float* wv, const float* x32) {
+void publish(int m, const int* slots, const float* wv, const uint8_t* repaux) {
     memcpy(G_slots_sh, slots, sizeof(G_slots_sh));
     memcpy(G_wv_sh, wv, sizeof(G_wv_sh));
-    G_x32_sh = x32;
+    G_repaux_sh = repaux;
     G_pub.store(m, std::memory_order_release);
 }
 void wait_layer(int m) { while (G_collect.load(std::memory_order_acquire) < NCHIP * (m + 1)) {} }

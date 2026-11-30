@@ -2,7 +2,7 @@
 
 GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
 
-当前状态: 端到端可用, 单流 decode **~30ms/token (~33 tok/s)**, 数值逐层与 numpy 参考对照通过 (详见 docs/allocation_and_quant.md §4.6)。
+当前状态: 端到端可用, 单流 decode **~29ms/token (~34 tok/s)**, 数值逐层与 numpy 参考对照通过 (详见 docs/allocation_and_quant.md §4.6)。
 
 ## 用法
 

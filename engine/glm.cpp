@@ -42,19 +42,20 @@ string G_dir;
 CUdeviceptr G_embed = 0, G_lmq8 = 0, G_norms = 0, G_gate = 0;
 CUdeviceptr G_attn = 0, G_shared = 0, G_dense = 0, G_kvbt = 0, G_cache = 0;
 int G_max_layers = N_LAYER;
-CUfunction F_add_extra, F_quant8, F_w4a8, F_route_top, F_copyf, F_flag, F_quant_q8_0, F_gemv_q8_0, F_repack_q8, F_dq_kvb_t, F_gemv_q4k2, F_gemv_q4k_sk;
+CUfunction F_add_extra, F_quant8, F_w4a8, F_copyf, F_flag, F_quant_q8_0, F_gemv_q8_0, F_repack_q8, F_dq_kvb_t, F_gemv_q4k2, F_gemv_q4k_sk, F_gemv_glu;
 CUfunction F_gemv_q4k, F_gemv_f16, F_gemv_f32w, F_gemv_i4, F_add_norm, F_norm_only, F_embed, F_silu_mul, F_rope, F_q_latent, F_attn, F_attn_uv;
-CUdeviceptr G_x = 0, G_xh = 0, G_logits = 0, G_qa = 0, G_qah = 0, G_q = 0, G_kva = 0, G_qc = 0, G_olat = 0, G_att16 = 0, G_aout = 0, G_g = 0, G_u = 0, G_h16 = 0, G_fout = 0, G_scores = 0, G_expd = 0, G_xq8 = 0, G_xsx = 0, G_hq8 = 0, G_hsx = 0;
+CUdeviceptr G_x = 0, G_xh = 0, G_logits = 0, G_qa = 0, G_qah = 0, G_q = 0, G_kva = 0, G_qc = 0, G_olat = 0, G_att16 = 0, G_aout = 0, G_g = 0, G_u = 0, G_h16 = 0, G_fout = 0, G_expd = 0, G_xq8 = 0, G_xsx = 0, G_hq8 = 0, G_hsx = 0;
 float* G_logits_h = nullptr;
-float* G_scores_h = nullptr;
+float* G_scores_h = nullptr; // gate 分数映射 pinned [256 f32][seq i32], gemv 直写 + k_flag 尾字
+CUdeviceptr G_scores_d = 0;
 uint8_t* G_exph = nullptr; // 专家 pinned staging
 CUdeviceptr G_resident = 0; // GPU 驻留专家 [75 层][12 个] x EXP_SLOT (int4 g128 原始布局)
-float* G_red = nullptr; // NPU partial 归约结果 (pinned, k_add 零拷贝直读)
+float* G_red = nullptr; // NPU partial 归约结果 (pinned, 下一层 add_norm 零拷贝折入)
 CUdeviceptr G_red_d = 0;
-float* G_route_h[2] = {}; // k_route_top 直写映射 pinned (层奇偶双缓冲): [x32 D][idx 8xi32][w 8xf32][seq i32]
-CUdeviceptr G_route_d[2] = {};
+float* G_xmir = nullptr; // xh 的 f32 镜像 (映射 pinned, add_norm 直写, CPU qx8 的输入)
+CUdeviceptr G_xmir_d = 0;
+alignas(64) uint8_t G_repaux[4 * 6144 + 48 * 8 * 3 * 4]; // CPU 预量化的 [xrep|xaux] (main 写, worker 读)
 CUdeviceptr G_logits_hd = 0; // G_logits_h 的设备映射指针 (末尾多一个 i32 尾字)
-CUdeviceptr G_bias_d = 0;
 int G_route_seq = 0, G_logits_seq = 0;
 vector<float> G_bias; // e_score_correction_bias, host [75][256]
 vector<int> G_expfd; // 75 个专家文件 fd
@@ -190,8 +191,7 @@ void attention(int L) {
     p3(2, t3);
     pa(0, tp);
     CUdeviceptr cache_l = G_cache + (uint64_t)L * MAX_CTX * KV_DIM * 2, crow = cache_l + (uint64_t)G_pos * KV_DIM * 2;
-    Cu::launch(F_rope, N_HEAD + 1, 1, 32, G_q, G_kva, crow, G_pos);
-    Cu::launch(F_norm_only, 1, 1, 1024, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, crow, KV_LORA, EPS_SUB);
+    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, crow, G_pos, EPS_SUB); // rope + kv norm 融合
     pa(1, tp);
     CUdeviceptr kvb = base + OFF_KVB; // uv 用 q4_K 原位; q_latent 用加载时转置的 f16 k 部分
     Cu::launch(F_q_latent, N_HEAD * KV_LORA / 8, 1, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, G_q, G_qc);
@@ -211,38 +211,41 @@ void attention(int L) {
 void ffn(int L) { // 结果写 G_fout
     if (L < N_DENSE) {
         CUdeviceptr b = G_dense + DENSE_L * L;
-        Cu::launch(F_gemv_q4k, (FF_DENSE + 1) / 2, 1, 64, b, RB_D, D, FF_DENSE, G_xh, G_g);
-        Cu::launch(F_gemv_q4k, (FF_DENSE + 1) / 2, 1, 64, b + (uint64_t)FF_DENSE * RB_D, RB_D, D, FF_DENSE, G_xh, G_u);
-        Cu::launch(F_silu_mul, 48, 1, 256, G_g, G_u, G_h16, FF_DENSE);
+        Cu::launch(F_gemv_glu, (FF_DENSE + 1) / 2, 1, 64, b, b + (uint64_t)FF_DENSE * RB_D, RB_D, D, FF_DENSE, G_xh, G_h16);
         Cu::launch(F_gemv_q4k, (D + 1) / 2, 1, 64, b + (uint64_t)FF_DENSE * RB_D * 2, RB_FFD, FF_DENSE, D, G_h16, G_fout);
         return;
     }
     int m = L - N_DENSE;
     double t1 = pf();
-    int par = m & 1;
-    Cu::launch(F_gemv_f32w, N_EXP / 4, 1, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, G_xh, G_scores);
     G_route_seq++;
-    Cu::launch(F_route_top, 1, 1, 256, G_scores, G_bias_d + (uint64_t)m * N_EXP * 4, G_xh, D, G_route_d[par], G_route_seq, ROUTE_SCALE);
+    Cu::launch(F_gemv_f32w, N_EXP / 4, 1, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, G_xh, G_scores_d); // 分数直写映射 pinned
+    Cu::launch(F_flag, 1, 1, 1, G_scores_d + (uint64_t)N_EXP * 4, G_route_seq);
     CUdeviceptr b = G_shared + SHARED_L * m; // 共享专家 + x 量化不依赖路由, 自旋前发出 (覆盖写 G_fout)
-    Cu::launch(F_gemv_q4k, (FF_EXP + 1) / 2, 1, 64, b, RB_D, D, FF_EXP, G_xh, G_g);
-    Cu::launch(F_gemv_q4k, (FF_EXP + 1) / 2, 1, 64, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, G_xh, G_u);
-    Cu::launch(F_silu_mul, 8, 1, 256, G_g, G_u, G_h16, FF_EXP);
+    Cu::launch(F_gemv_glu, (FF_EXP + 1) / 2, 1, 64, b, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, G_xh, G_h16); // gate+up+silu 一次 launch
     Cu::launch(F_gemv_q4k, (D + 1) / 2, 1, 64, b + (uint64_t)FF_EXP * RB_D * 2, RB_FFE, FF_EXP, D, G_h16, G_fout);
     Cu::launch(F_quant8, D / 128, 1, 128, G_xh, G_xq8, G_xsx, D); // w4a8: x 量化一次 (与 NPU qx8 同语义)
-    while (*(volatile int32_t*)(G_route_h[par] + D + 16) < G_route_seq) _mm_pause(); // 自旋等 k_route_top 直写 (无 d2h)
-    const int* idx = (const int*)(G_route_h[par] + D);
-    const float* wv8 = G_route_h[par] + D + 8;
+    while (*(volatile int32_t*)(G_scores_h + N_EXP) < G_route_seq) _mm_pause(); // 自旋等分数落地
+    float s[N_EXP]; // top8 是 256 元素的一维操作, CPU 算 (~3µs), 别上 GPU
+    int idx[N_EXP];
+    for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-G_scores_h[i])); idx[i] = i; }
+    const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
+    std::partial_sort(idx, idx + TOPK, idx + N_EXP, [&](int a2, int b2) { return s[a2] + bias[a2] > s[b2] + bias[b2]; });
+    float wsum = 1e-20f;
+    for (int i = 0; i < TOPK; i++) wsum += s[idx[i]];
     int npu_slots[TOPK];
     float npu_wv[TOPK];
     int gpu_hits[TOPK], n_gpu = 0;
     float gpu_w[TOPK];
     for (int i = 0; i < TOPK; i++) {
         int e = idx[i];
-        if (e < 12) { npu_slots[i] = 0; npu_wv[i] = 0; gpu_hits[n_gpu] = e; gpu_w[n_gpu++] = wv8[i]; }
-        else { npu_slots[i] = e - 12; npu_wv[i] = wv8[i]; }
+        float w = s[e] / wsum * ROUTE_SCALE;
+        if (e < 12) { npu_slots[i] = 0; npu_wv[i] = 0; gpu_hits[n_gpu] = e; gpu_w[n_gpu++] = w; }
+        else { npu_slots[i] = e - 12; npu_wv[i] = w; }
     }
-    if (Npu::G_npu_on) Npu::publish(m, npu_slots, npu_wv, G_route_h[par]); // x32 已由 kernel 直写缓冲区头部
-    else {
+    if (Npu::G_npu_on) { // x 在 CPU 预量化 (AVX512, 与片上 k_qx8 逐字节一致), worker 只搬运
+        Npu::qx8_host(G_xmir, D, G_repaux);
+        Npu::publish(m, npu_slots, npu_wv, G_repaux);
+    } else {
         read_experts(m, idx); // 回退: 盘 -> pinned (8 线程)
         Cu::h2d(G_expd, G_exph, TOPK * EXP_SLOT);
     }
@@ -250,7 +253,7 @@ void ffn(int L) { // 结果写 G_fout
     if (G_prof_on) G_prof[1] += t2 - t1;
     int n_run = Npu::G_npu_on ? n_gpu : TOPK;
     for (int i = 0; i < n_run; i++) { // GPU 侧专家累加 (w4a8): NPU 模式只算驻留命中, 回退模式算全部 8 个
-        float w = Npu::G_npu_on ? gpu_w[i] : wv8[i];
+        float w = Npu::G_npu_on ? gpu_w[i] : s[idx[i]] / wsum * ROUTE_SCALE;
         CUdeviceptr ep = Npu::G_npu_on ? G_resident + ((uint64_t)m * 12 + gpu_hits[i]) * EXP_SLOT : G_expd + i * EXP_SLOT;
         CUdeviceptr es = ep + 3 * EXP_P;
         Cu::launch(F_w4a8, FF_EXP / 4, 1, 128, ep, es, G_xq8, G_xsx, D, FF_EXP, G_g, 1.0f, 0);
@@ -270,8 +273,7 @@ void ffn(int L) { // 结果写 G_fout
             for (int c = 1; c < Npu::NCHIP; c++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[c].y_pin + i));
             _mm256_storeu_ps(G_red + i, acc);
         }
-        Cu::use();
-        Cu::launch(F_add_extra, 24, 1, 256, G_fout, G_red_d, D); // 零拷贝直读 pinned G_red (每层路由自旋是天然 WAR 序点)
+        Cu::use(); // G_red 不再单独 k_add, 由下一层 add_norm 零拷贝折入
         if (G_prof_on) G_prof[5] += pf() - t4;
     }
 }
@@ -286,6 +288,7 @@ void glm_init(const char* dir, int gpu) {
     F_gemv_q4k = Cu::func("k_gemv2_q4k"); // qwen 系 fp16 内积 gemv, grid (n+1)/2 block 64
     F_gemv_q4k2 = Cu::func("k_gemv2_q4k_sk2");
     F_gemv_q4k_sk = Cu::func("k_gemv2_q4k_sk");
+    F_gemv_glu = Cu::func("k_gemv2_glu");
     F_gemv_f16 = Cu::func("k_gemv_f16");
     F_gemv_f32w = Cu::func("k_gemv_f32w");
     F_gemv_i4 = Cu::func("k_gemv_i4");
@@ -293,14 +296,13 @@ void glm_init(const char* dir, int gpu) {
     F_norm_only = Cu::func("k_norm_only");
     F_embed = Cu::func("k_embed");
     F_silu_mul = Cu::func("k_silu_mul");
-    F_rope = Cu::func("k_rope");
+    F_rope = Cu::func("k_rope_kv");
     F_q_latent = Cu::func("k_q_latent");
     F_attn = Cu::func("k_attn");
     F_attn_uv = Cu::func("k_attn_uv");
     F_add_extra = Cu::func("k_add");
     F_quant8 = Cu::func("k_quant8");
     F_w4a8 = Cu::func("k_gemv_w4a8");
-    F_route_top = Cu::func("k_route_top");
     F_copyf = Cu::func("k_copyf");
     F_flag = Cu::func("k_flag");
     F_quant_q8_0 = Cu::func("k_quant_q8_0");
@@ -328,8 +330,6 @@ void glm_init(const char* dir, int gpu) {
     FILE* fb = fopen((G_dir + "/cuda/gate_bias.f32.bin").c_str(), "rb");
     if (!fb || fread(G_bias.data(), 4, G_bias.size(), fb) != G_bias.size()) { fprintf(stderr, "❌ gate_bias 读取失败\n"); _Exit(1); }
     fclose(fb);
-    G_bias_d = Cu::alloc(G_bias.size() * 4);
-    Cu::h2d(G_bias_d, G_bias.data(), G_bias.size() * 4);
     G_kvbt = Cu::alloc((uint64_t)N_LAYER * N_HEAD * KV_LORA * 192 * 2); // kv_b k 部分转置 f16 常驻 (~0.98GB)
     for (int L = 0; L < N_LAYER; L++) Cu::launch(F_dq_kvb_t, KV_LORA, N_HEAD, 128, G_attn + ATTN_L * L + OFF_KVB, RB_KVL, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2);
     G_cache = Cu::alloc((uint64_t)N_LAYER * MAX_CTX * KV_DIM * 2);
@@ -348,7 +348,6 @@ void glm_init(const char* dir, int gpu) {
     G_u = Cu::alloc(FF_DENSE * 4);
     G_h16 = Cu::alloc(FF_DENSE * 2);
     G_fout = Cu::alloc(D * 4);
-    G_scores = Cu::alloc(N_EXP * 4);
     G_expd = Cu::alloc(TOPK * EXP_SLOT);
     G_xq8 = Cu::alloc(D);
     G_xsx = Cu::alloc(D / 128 * 4);
@@ -357,7 +356,9 @@ void glm_init(const char* dir, int gpu) {
     G_logits_h = (float*)Cu::alloc_pinned((uint64_t)VOCAB * 4 + 64); // 末尾 +64B 放尾字
     memset(G_logits_h, 0, (uint64_t)VOCAB * 4 + 64);
     G_logits_hd = Cu::devptr(G_logits_h);
-    G_scores_h = (float*)Cu::alloc_pinned(N_EXP * 4);
+    G_scores_h = (float*)Cu::alloc_pinned(N_EXP * 4 + 64); // 末尾 +64B 放尾字
+    memset(G_scores_h, 0, N_EXP * 4 + 64);
+    G_scores_d = Cu::devptr(G_scores_h);
     G_exph = (uint8_t*)Cu::alloc_pinned(TOPK * EXP_SLOT);
     for (int m = 0; m < N_LAYER - N_DENSE; m++) {
         char p[512];
@@ -367,12 +368,10 @@ void glm_init(const char* dir, int gpu) {
         G_expfd.push_back(fd);
     }
     G_red = (float*)Cu::alloc_pinned(D * 4);
+    memset(G_red, 0, D * 4);
     G_red_d = Cu::devptr(G_red);
-    for (int i = 0; i < 2; i++) {
-        G_route_h[i] = (float*)Cu::alloc_pinned((D + 20) * 4);
-        memset(G_route_h[i], 0, (D + 20) * 4);
-        G_route_d[i] = Cu::devptr(G_route_h[i]);
-    }
+    G_xmir = (float*)Cu::alloc_pinned(D * 4);
+    G_xmir_d = Cu::devptr(G_xmir);
     G_prof_lv = getenv("GLM_PROF") ? atoi(getenv("GLM_PROF")) : 0;
     G_prof_on = G_prof_lv > 0;
     const char* nv = getenv("GLM_NPU");
@@ -395,16 +394,18 @@ void glm_step(int token, float* out_logits) {
     if (Npu::G_npu_on) Npu::start_token(G_max_layers > N_DENSE ? G_max_layers - N_DENSE : 0);
     if (G_pos >= MAX_CTX) { fprintf(stderr, "❌ 超出 MAX_CTX=%d\n", MAX_CTX); _Exit(1); }
     Cu::launch(F_embed, 48, 1, 256, G_embed, token, G_x, D);
-    CUdeviceptr pending = 0;
+    CUdeviceptr pending = 0, pending_red = 0; // red = 上一 MoE 层的 NPU 归约 (pinned 零拷贝), 折进本层 add_norm
     for (int L = 0; L < G_max_layers; L++) {
         double ta = pf();
         CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
-        Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, norms_l, G_xh, D, EPS_LN);
+        Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, norms_l, G_xh, (CUdeviceptr)0, D, EPS_LN);
         attention(L);
-        Cu::launch(F_add_norm, 1, 1, 1024, G_x, G_aout, norms_l + (uint64_t)D * 4, G_xh, D, EPS_LN);
-        if (G_prof_on) { if (Npu::G_npu_on && L >= N_DENSE) Cu::d2h(G_scores_h, G_scores, 4); G_prof[0] += pf() - ta; }
+        CUdeviceptr mir = Npu::G_npu_on && L >= N_DENSE ? G_xmir_d : 0; // xh 镜像给 NPU 广播
+        Cu::launch(F_add_norm, 1, 1, 1024, G_x, G_aout, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, G_xh, mir, D, EPS_LN);
+        if (G_prof_on) { Cu::sync(); G_prof[0] += pf() - ta; }
         ffn(L);
         pending = G_fout;
+        pending_red = Npu::G_npu_on && L >= N_DENSE ? G_red_d : 0;
     }
     if (G_prof_on) {
         static int pn = 0;
@@ -417,7 +418,7 @@ void glm_step(int token, float* out_logits) {
     G_pos++;
     if (!out_logits) { Cu::sync(); return; }
     CUdeviceptr model_norm = G_norms + (uint64_t)NORM_F * 4 * N_LAYER;
-    Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, model_norm, G_xh, D, EPS_LN);
+    Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
     G_logits_seq++;
     Cu::launch(F_copyf, 48, 1, 256, G_logits_hd, G_logits, VOCAB); // 合并写映射 pinned + 尾字自旋 (无同步 d2h)
@@ -441,7 +442,10 @@ void glm_dbg_step(int token, int n_layers, float* x_out) { // 只跑前 n_layers
     glm_step(token, nullptr);
     G_max_layers = N_LAYER;
     Cu::use();
-    if (n_layers > 0) Cu::launch(F_add_extra, 24, 1, 256, G_x, G_fout, D);
+    if (n_layers > 0) {
+        Cu::launch(F_add_extra, 24, 1, 256, G_x, G_fout, D);
+        if (Npu::G_npu_on && n_layers > N_DENSE) Cu::launch(F_add_extra, 24, 1, 256, G_x, G_red_d, D); // NPU 归约不再预先并入 fout
+    }
     Cu::d2h(x_out, G_x, D * 4);
 }
 
@@ -453,20 +457,19 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
     static float x32[6144];
     for (int i = 0; i < 6144; i++) x32[i] = 0.03f * sinf(i * 0.37f);
     const int NP = 9;
-    const char* names[NP] = {"upload(scr+ring)", "ring_4B", "qx8g_x", "w8gu2", "silu_qx8", "w8sp", "d2h_y", "poll_1", "chain"};
+    const char* names[NP] = {"qx8_cpu", "upload(scr+ring)", "ring_4B", "w8gu2", "silu_qx8", "w8sp", "d2h_y", "poll_1", "chain"};
     double acc[NP] = {};
     char* scr = (char*)ch.d_scr;
     for (int it = -20; it < iters; it++) { // 阶段A: 每 kernel 同步计时 (gate_seq=0 直跑); 前 20 次热身不计
         double t[8];
         t[0] = now_s();
-        Npu::upload_ring(chip, 0, slots, wv, x32, ++ch.seq);
-        t[1] = now_s(); // upload_ring 含 scr h2d + ring 4B, 拆分: 单独再敲一次 ring 测 4B 单价
+        Npu::qx8_host(x32, 6144, G_repaux);
+        t[1] = now_s();
+        Npu::upload_ring(chip, 0, slots, wv, G_repaux, ++ch.seq);
+        t[2] = now_s(); // upload_ring 含 scr h2d + ring 4B, 拆分: 单独再敲一次 ring 测 4B 单价
         Npu::ck(aclrtMemcpy(ch.d_flag, 4, &ch.seq, 4, ACL_MEMCPY_HOST_TO_DEVICE), "b ring");
-        t[2] = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_qx8g)(8, ch.st, scr + Npu::UP_X, ch.d_xrep, ch.d_xaux, 6144, ch.d_flag, 0), "b qx8g");
-        Npu::ck(aclrtSynchronizeStream(ch.st), "b s0");
         t[3] = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + Npu::UP_TGU, ch.d_xrep, ch.d_xaux, ch.d_yall, 512, 6144, ch.d_flag, 0, 0), "b w8gu2");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + Npu::UP_TGU, scr + Npu::UP_XREP, scr + Npu::UP_XAUX, ch.d_yall, 512, 6144, ch.d_flag, 0, 0), "b w8gu2");
         Npu::ck(aclrtSynchronizeStream(ch.st), "b s1");
         t[4] = now_s();
         Npu::ck(ACLRT_LAUNCH_KERNEL(k_silu_qx8)(4, ch.st, ch.d_yall, scr + Npu::UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux), "b silu_qx8");
@@ -487,8 +490,9 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
     for (int it = -20; it < iters; it++) { // 阶段B: 生产路径 (预下发整链 + ring + 轮询 + 收 y) 的端到端时延
         ++ch.seq;
         Npu::enqueue_layer(chip, ch.seq, ch.seq);
+        Npu::qx8_host(x32, 6144, G_repaux);
         double tb = now_s();
-        Npu::upload_ring(chip, 0, slots, wv, x32, ch.seq);
+        Npu::upload_ring(chip, 0, slots, wv, G_repaux, ch.seq);
         while (!Npu::poll_done(chip, ch.seq)) {}
         Npu::ck(aclrtMemcpy(ch.y_pin, 6144 * 4, ch.d_y, 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "b y2");
         if (it >= 0) acc[8] += now_s() - tb;
@@ -502,7 +506,8 @@ void glm_npu_dbg(int chip, int m, const int* slots, const float* wv, const float
     Npu::chip_bind(chip);
     Npu::Chip& ch = Npu::G_chips[chip];
     ch.seq++;
-    Npu::upload_ring(chip, m, slots, wv, x32, ch.seq);
+    Npu::qx8_host(x32, D, G_repaux);
+    Npu::upload_ring(chip, m, slots, wv, G_repaux, ch.seq);
     Npu::enqueue_layer(chip, ch.seq, ch.seq);
     Npu::ck(aclrtSynchronizeStream(ch.st), "dbg sync");
     Npu::ck(aclrtMemcpy(y_out, D * 4, ch.d_y, D * 4, ACL_MEMCPY_DEVICE_TO_HOST), "dbg y");
