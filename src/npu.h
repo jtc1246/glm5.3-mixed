@@ -28,8 +28,8 @@
 #include "aclrtlaunch_k_gemm_w8sp.h"
 #include "aclrtlaunch_k_silu_w.h"
 #include "aclrtlaunch_k_silu_qx8.h"
-#include "aclrtlaunch_k_pf_moe.h"
-#include "aclrtlaunch_k_pf_red.h"
+#include "aclrtlaunch_k_pf_gu.h"
+#include "aclrtlaunch_k_pf_down.h"
 
 namespace {
 namespace Npu {
@@ -111,18 +111,18 @@ void ck(aclError r, const char* what) {
 }
 
 // prefill chunk 常量 (与 kernels_glm_npu.cpp 的 PF_* 一致); W4A8: x 为 u8 池 + per-(token,组) aux
-const int PF_T = 256;
-const uint64_t PF_XP = 48ull * 4 * 2048, PF_HP = 2ull * 4 * 2048, PF_YG = 64ull * 512 * 4;
-const uint64_t PF_SCR = PF_XP + PF_HP + PF_YG;
+const int PF_T = 1024;
+const uint64_t PF_XP = 48ull * 4 * 2048, PF_YG = 64ull * 512 * 4;
+const uint64_t PF_SCR = PF_XP + PF_YG;
 const uint64_t PF_AUX_B = (uint64_t)PF_T * 144 * 4; // [T][3][48] f32
-const uint64_t PF_META_B = 244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2; // etab + tix + wrt
+const uint64_t PF_META_B = 244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2 + 248 * 4; // etab + tix + wrt + hoff (hp 池各专家起始偏移, 补到 248 个凑 32B 整倍数供 DataCopy)
 
 struct Chip {
     aclrtContext ctx = nullptr;
     aclrtStream st = nullptr;
     void* d_w = nullptr; // 权重 blob (LAYER_BYTES * 75)
     void *d_scr = nullptr, *d_yall = nullptr, *d_hall = nullptr, *d_hrep = nullptr, *d_haux = nullptr, *d_y = nullptr, *d_flag = nullptr;
-    void *d_pfx = nullptr, *d_pfxa = nullptr, *d_pfmeta = nullptr, *d_pfscr = nullptr, *d_pfy8 = nullptr, *d_pfout = nullptr; // prefill chunk 缓冲
+    void *d_pfx = nullptr, *d_pfxa = nullptr, *d_pfmeta = nullptr, *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr; // prefill chunk 缓冲 (hp = gu->down 交接池)
     uint8_t* pf_pin = nullptr; // xpool+meta 上传 staging (pinned)
     float* pfy_pin = nullptr; // [PF_T][6144] y 回收 (pinned)
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
@@ -189,7 +189,16 @@ void init(const char* dir) {
         ck(aclrtCreateContext(&ch.ctx, c), "CreateContext");
         ck(aclrtCreateStreamWithConfig(&ch.st, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC), "CreateStream");
         ck(aclrtMalloc(&ch.d_w, LAYER_BYTES * N_MOE, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc blob");
-        auto al = [&](void** p, size_t n) { ck(aclrtMalloc(p, n, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc"); ck(aclrtMemset(*p, n, 0, n), "Memset"); };
+        auto al = [&](void** p, size_t n) {
+            aclError r = aclrtMalloc(p, n, ACL_MEM_MALLOC_NORMAL_ONLY); // 小缓冲用普通页, 不与 47GB 权重 blob 抢大页池 (碎片化致 201MB 分配失败)
+            if (r != ACL_SUCCESS) {
+                size_t fr = 0, tt = 0;
+                aclrtGetMemInfo(ACL_DDR_MEM, &fr, &tt);
+                fprintf(stderr, "❌ 芯 %d aclrtMalloc %.1fMB 失败 %d (free %.1fMB)\n", c, n / 1e6, (int)r, fr / 1e6);
+                _Exit(1);
+            }
+            ck(aclrtMemset(*p, n, 0, n), "Memset");
+        };
         al(&ch.d_scr, UP_TOTAL);
         al(&ch.d_yall, (uint64_t)TOPK_N * 512 * 4);
         al(&ch.d_hall, FFE_ * 4);
@@ -201,7 +210,7 @@ void init(const char* dir) {
         al(&ch.d_pfxa, PF_AUX_B);
         al(&ch.d_pfmeta, PF_META_B);
         al(&ch.d_pfscr, 8 * PF_SCR);
-        al(&ch.d_pfy8, 8ull * PF_T * D_ * 4);
+        al(&ch.d_pfhp, 8 << 20);
         al(&ch.d_pfout, (uint64_t)PF_T * D_ * 4);
         ck(aclrtMallocHost((void**)&ch.pf_pin, (uint64_t)PF_T * D_ + PF_AUX_B + PF_META_B), "MallocHost pf");
         ck(aclrtMallocHost((void**)&ch.pfy_pin, (uint64_t)PF_T * D_ * 4), "MallocHost pfy");
@@ -253,11 +262,14 @@ void pf_upload(int c, const uint8_t* xu8, const float* aux, int T, const uint8_t
     ck(aclrtMemcpy(ch.d_pfmeta, PF_META_B, ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, PF_META_B, ACL_MEMCPY_HOST_TO_DEVICE), "pf meta");
 }
 
-void pf_run_layer(int c, int m, int T, int32_t done_seq) { // 入队本层 chunk FFN (不等待), done 走 doorbell 槽
+void pf_run_layer(int c, int m, int T, int32_t done_seq) { // 入队本层 chunk FFN (gu + down 两段, 流内串行即交接同步), done 走 doorbell 槽
     Chip& ch = G_chips[c];
     char* meta = (char*)ch.d_pfmeta;
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_moe)(8, ch.st, ch.d_w, meta, meta + 244 * 2 * 4, meta + 244 * 2 * 4 + (PF_T * 8 + 8) * 4, ch.d_pfx, ch.d_pfxa, ch.d_pfscr, ch.d_pfy8, m, T, ch.d_flag, 0, 0), "pf_moe");
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_red)(8, ch.st, ch.d_pfy8, ch.d_pfout, T, ch.d_flag, done_seq), "pf_red");
+    char* tix = meta + 244 * 2 * 4;
+    char* wrt = tix + (PF_T * 8 + 8) * 4;
+    char* hoff = wrt + (PF_T * 8 + 8) * 4;
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, meta, hoff, tix, wrt, ch.d_pfx, ch.d_pfxa, ch.d_pfscr, ch.d_pfhp, m, T, ch.d_flag, 0, 0), "pf_gu");
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, meta, hoff, tix, ch.d_pfhp, ch.d_pfout, m, T, ch.d_flag, 0, done_seq), "pf_down");
 }
 
 bool poll_done(int c, int32_t seq) { // 8 个 block 槽全部 >= seq

@@ -55,7 +55,7 @@ CUdeviceptr G_iscore = 0, G_ihist = 0, G_itkst = 0, G_itkcnt = 0, G_itkoff = 0, 
 CUdeviceptr G_po = 0, G_pml = 0; // 注意力 split 的分段输出 [16][64][512] f32 + (max,sum)
 CUfunction F_attn_mrg;
 // ---- prefill chunk (批量 T<=256) ----
-const int PF_T = 256, PF_TB = 16; // chunk 大小 / topk 子批 query 数
+const int PF_T = 1024, PF_TB = 16; // chunk 大小 (与 npu.h/kernels_glm_npu.cpp 的 PF_T 一致) / topk 子批 query 数
 CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qlat_pf, F_attn_pf, F_uv_pf, F_f32w_pf, F_quant8_pf;
 CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf, F_xaux_pf;
 CUdeviceptr P_x = 0, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_olat = 0, P_att = 0, P_aout = 0;
@@ -528,27 +528,37 @@ void prefill_chunk(const int* toks, int T) {
         Cu::d2h(P_xaux_h, P_xaux, (uint64_t)T * 144 * 4);
         const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
         int ecnt[244] = {};
-        for (int t = 0; t < T; t++) { // CPU 路由: sigmoid + bias top8 (与 decode route_layer 同语义)
-            float s[N_EXP];
-            int idx[N_EXP];
-            const float* row = P_gate_h + (uint64_t)t * N_EXP;
-            for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-row[i])); idx[i] = i; }
-            std::partial_sort(idx, idx + TOPK, idx + N_EXP, [&](int a2, int b2) { return s[a2] + bias[a2] > s[b2] + bias[b2]; });
-            float wsum = 1e-20f;
-            for (int i = 0; i < TOPK; i++) wsum += s[idx[i]];
-            uint8_t* tab = P_restab_h + (uint64_t)t * 128;
-            long long* toff = (long long*)(tab + 8);
-            float* tw = (float*)(tab + 72);
-            int n_gpu = 0;
-            for (int i = 0; i < TOPK; i++) {
-                int e = idx[i];
-                float w = s[e] / wsum * ROUTE_SCALE;
-                s_sel8[t][i] = e;
-                s_w8[t][i] = w;
-                if (e < 12) { toff[n_gpu] = (long long)(((uint64_t)m * 12 + e) * EXP_SLOT); tw[n_gpu++] = w; }
-                else ecnt[e - 12]++;
-            }
-            *(volatile int*)tab = n_gpu;
+        {
+            const int NTH = 8; // CPU 路由多线程: sigmoid + bias top8 (与 decode route_layer 同语义), 每线程局部计数后合并
+            int ecnt_th[NTH][244] = {};
+            vector<std::thread> ths;
+            for (int th = 0; th < NTH; th++) ths.emplace_back([&, th] {
+                for (int t = th; t < T; t += NTH) {
+                    float s[N_EXP];
+                    int idx[N_EXP];
+                    const float* row = P_gate_h + (uint64_t)t * N_EXP;
+                    for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-row[i])); idx[i] = i; }
+                    std::partial_sort(idx, idx + TOPK, idx + N_EXP, [&](int a2, int b2) { return s[a2] + bias[a2] > s[b2] + bias[b2]; });
+                    float wsum = 1e-20f;
+                    for (int i = 0; i < TOPK; i++) wsum += s[idx[i]];
+                    uint8_t* tab = P_restab_h + (uint64_t)t * 128;
+                    long long* toff = (long long*)(tab + 8);
+                    float* tw = (float*)(tab + 72);
+                    int n_gpu = 0;
+                    for (int i = 0; i < TOPK; i++) {
+                        int e = idx[i];
+                        float w = s[e] / wsum * ROUTE_SCALE;
+                        s_sel8[t][i] = e;
+                        s_w8[t][i] = w;
+                        if (e < 12) { toff[n_gpu] = (long long)(((uint64_t)m * 12 + e) * EXP_SLOT); tw[n_gpu++] = w; }
+                        else ecnt_th[th][e - 12]++;
+                    }
+                    *(volatile int*)tab = n_gpu;
+                }
+            });
+            for (auto& th : ths) th.join();
+            for (int th = 0; th < NTH; th++)
+                for (int e = 0; e < 244; e++) ecnt[e] += ecnt_th[th][e];
         }
         int32_t* etab = (int32_t*)P_meta_h;
         int32_t* tix = (int32_t*)(P_meta_h + 244 * 2 * 4);
@@ -556,6 +566,18 @@ void prefill_chunk(const int* toks, int T) {
         int off = 0;
         int ewr[244];
         for (int e = 0; e < 244; e++) { etab[e * 2] = ecnt[e]; etab[e * 2 + 1] = off; ewr[e] = off; off += ecnt[e]; }
+        int32_t* hoff = (int32_t*)(P_meta_h + 244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2); // hp 池各专家起始偏移 (与 kernel pf_chunk_bytes 公式一致)
+        {
+            uint32_t cur = 0;
+            for (int e = 0; e < 244; e++) {
+                hoff[e] = (int32_t)cur;
+                for (int m0 = 0; m0 < ecnt[e]; m0 += 64) {
+                    int mc = ecnt[e] - m0 < 64 ? ecnt[e] - m0 : 64;
+                    cur += (uint32_t)((mc + 15) / 16) * 4096 + 3 * 512;
+                }
+            }
+            if (cur > (8u << 20)) { fprintf(stderr, "❌ hp 池溢出 %u\n", cur); _Exit(1); }
+        }
         for (int t = 0; t < T; t++)
             for (int i = 0; i < TOPK; i++) {
                 int e = s_sel8[t][i] - 12;
@@ -572,10 +594,18 @@ void prefill_chunk(const int* toks, int T) {
         Cu::launch3(F_ressq_pf, FF_EXP / 128, 8, (unsigned)T, 128, P_restab_d, P_rg, P_ru, P_rh8, P_rhs);
         Cu::launch3(F_resdn_pf, (D + 3) / 4, 1, (unsigned)T, 128, G_resident, P_restab_d, P_rh8, P_rhs, P_fout);
         Npu::pf_layer(m, T, P_xu8_h, P_xaux_h, P_meta_h); // 阻塞等 8 芯 (GPU 共享/驻留与之并行)
-        for (int i = 0; i < T * D; i += 8) { // 8 芯 partial AVX 归约
-            __m256 acc = _mm256_loadu_ps(Npu::G_chips[0].pfy_pin + i);
-            for (int c = 1; c < Npu::NCHIP; c++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[c].pfy_pin + i));
-            _mm256_storeu_ps(P_ynpu_h + i, acc);
+        {
+            const int NTH = 8; // 8 芯 partial AVX 归约多线程 (T=1024 时 200MB 读)
+            vector<std::thread> ths;
+            int per = T * D / NTH;
+            for (int th = 0; th < NTH; th++) ths.emplace_back([&, th] {
+                for (int i = th * per; i < (th + 1) * per; i += 8) {
+                    __m256 acc = _mm256_loadu_ps(Npu::G_chips[0].pfy_pin + i);
+                    for (int c = 1; c < Npu::NCHIP; c++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[c].pfy_pin + i));
+                    _mm256_storeu_ps(P_ynpu_h + i, acc);
+                }
+            });
+            for (auto& th : ths) th.join();
         }
         Cu::h2d(P_ynpu, P_ynpu_h, (uint64_t)T * D * 4);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_fout, T * D);
@@ -754,7 +784,7 @@ void glm_init(const char* dir, int gpu) {
         P_xu8_h = (uint8_t*)Cu::alloc_pinned((uint64_t)PF_T * D);
         P_xaux_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * 144 * 4);
         P_ynpu_h = (float*)Cu::alloc_pinned((uint64_t)PF_T * D * 4);
-        P_meta_h = (uint8_t*)malloc(244 * 2 * 4 + (PF_T * 8 + 8) * 4 * 2);
+        P_meta_h = (uint8_t*)calloc(Npu::PF_META_B, 1); // 含 hoff 段 (248 补齐), calloc 保证补齐区为 0
     }
     G_x = Cu::alloc(D * 4);
     G_xh = Cu::alloc(D * 2);
@@ -849,8 +879,9 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
     if (G_pos + n > G_ctx) { fprintf(stderr, "❌ 超出 KV 容量 %d\n", G_ctx); _Exit(1); }
     int lastT = 0;
     double t0 = now_s();
-    for (int c0 = 0; c0 < n; c0 += PF_T) {
-        int T = n - c0 < PF_T ? n - c0 : PF_T;
+    static int chk = [] { const char* e = getenv("GLM_PF_CHUNK"); int v = e ? atoi(e) : PF_T; return v > 0 && v <= PF_T ? v : PF_T; }(); // 对照/调优用: 运行时缩小 chunk
+    for (int c0 = 0; c0 < n; c0 += chk) {
+        int T = n - c0 < chk ? n - c0 : chk;
         prefill_chunk(toks + c0, T);
         lastT = T;
         fprintf(stderr, "\rℹ️ prefill %d/%d (%.1f tok/s)", c0 + T, n, (c0 + T) / (now_s() - t0));
@@ -1030,6 +1061,15 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const floa
     memcpy(meta.data(), etab, 244 * 2 * 4);
     memcpy(meta.data() + 244 * 2 * 4, tix, (Npu::PF_T * 8 + 8) * 4);
     memcpy(meta.data() + 244 * 2 * 4 + (Npu::PF_T * 8 + 8) * 4, wrt, (Npu::PF_T * 8 + 8) * 4);
+    int32_t* hoff = (int32_t*)(meta.data() + 244 * 2 * 4 + (Npu::PF_T * 8 + 8) * 4 * 2);
+    uint32_t cur = 0;
+    for (int e = 0; e < 244; e++) { // 与 kernel pf_chunk_bytes 一致
+        hoff[e] = (int32_t)cur;
+        for (int m0 = 0; m0 < etab[e * 2]; m0 += 64) {
+            int mc = etab[e * 2] - m0 < 64 ? etab[e * 2] - m0 : 64;
+            cur += (uint32_t)((mc + 15) / 16) * 4096 + 3 * 512;
+        }
+    }
     Npu::pf_upload(chip, xu8, aux, T, meta.data());
     ch.seq++;
     Npu::pf_run_layer(chip, moe_idx, T, ch.seq);
@@ -1042,10 +1082,6 @@ void glm_npu_pf_scr(int chip, uint64_t off, uint64_t n, uint8_t* out) { // 读 p
     Npu::ck(aclrtMemcpy(out, n, (char*)Npu::G_chips[chip].d_pfscr + off, n, ACL_MEMCPY_DEVICE_TO_HOST), "pf scr");
 }
 
-void glm_npu_pf_y8(int chip, int core, int T, float* out) { // 读单核 y 缓冲
-    Npu::chip_bind(chip);
-    Npu::ck(aclrtMemcpy(out, (uint64_t)T * 6144 * 4, (char*)Npu::G_chips[chip].d_pfy8 + (uint64_t)core * Npu::PF_T * 6144 * 4, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf y8");
-}
 
 void glm_npu_dbg(int chip, int m, const int* slots, const float* wv, const float* x32, float* y_out, float* yall_out, float* hall_out) {
     Npu::chip_bind(chip);
