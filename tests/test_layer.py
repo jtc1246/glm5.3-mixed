@@ -1,9 +1,11 @@
 # 逐层数值对照: 引擎 glm_dbg_step vs numpy 全精度镜像 (fp16 转换点一致), 覆盖 dense/MoE/注意力/两个位置
+import os
 import ctypes, sys
 import numpy as np
 
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine/tests')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+sys.path.insert(0, f'{ROOT}/vendor')
+sys.path.insert(0, f'{ROOT}/tests')
 import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
@@ -145,7 +147,7 @@ def ref_forward(tokens, n_layers):  # 返回最后一个 token 在 n_layers 深�
 
 import os
 ROWCMP = os.environ.get('GLM_TEST_ROWCMP') == '1'
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 tokens = [109377, 11]  # "你好" ","
 for n_layers in [1, 4]:

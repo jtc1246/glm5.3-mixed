@@ -1,4 +1,5 @@
 # DSA 端到端验证: 长 ctx (>2048) 大海捞针 + 贪心生成; 输出写 stdout, 配合 GLM_GRAPH=0/1 两次运行对照
+import os
 import ctypes, sys, time
 import numpy as np
 import jinja2
@@ -22,7 +23,8 @@ text = tpl.render(messages=[{'role': 'user', 'content': body + '\n\n' + QUESTION
 ids = tok.encode(text).ids
 print(f'ℹ️ prompt {len(ids)} 个 token (needle 在前约 1/8 处)', file=sys.stderr)
 assert len(ids) > 2300, '上下文必须超过 2048 才能触发 DSA'
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_reset()
 logits = np.zeros(VOCAB, dtype=np.float32)

@@ -1,9 +1,11 @@
 # DSA indexer 单元对照: fp8 codec / k 行 (wk gemv + LayerNorm + rope + e4m3 入缓存) / q (wq_b gemv + rope)
 # 引擎 vs numpy (权重同源 indexer.bin), 只跑 layer 0 (slot 0), token 从 embedding 直接可算
+import os
 import ctypes, sys
 import numpy as np
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine/tests')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+sys.path.insert(0, f'{ROOT}/vendor')
+sys.path.insert(0, f'{ROOT}/tests')
 import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
@@ -46,7 +48,7 @@ def dq_attn(L, off, n, k):
     raw = np.frombuffer(f.read(n * rb(k)), dtype=np.uint8).reshape(n, rb(k))
     return gq.dequantize(raw, GGMLQuantizationType.Q4_K).reshape(n, k)
 
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 # 1. fp8 codec: GPU 转换 vs numpy 模拟, 必须逐字节一致
 rng = np.random.default_rng(7)

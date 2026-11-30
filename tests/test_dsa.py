@@ -1,13 +1,15 @@
 # DSA 打分 + top-2048 选择对照: 引擎喂 2200 token (只跑前 7 层, 最后的 indexer 层是 layer 6 = slot 3),
 # 最后一步 ctx>2048 触发打分; numpy 用引擎导出的 k cache / q / w32 重算分数 (容差), 并从引擎分数精确复算 topk (逐元素一致)
+import os
 import ctypes, sys, time
 import numpy as np
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine/tests')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+sys.path.insert(0, f'{ROOT}/tests')
 import fp8_ref as fp8
 
 LOCAL = '/root/local_llm/models/glm53_local'
 N, NL, SLOT, TOPSEL = 2200, 7, 3, 2048
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_reset()
 rng = np.random.default_rng(42)

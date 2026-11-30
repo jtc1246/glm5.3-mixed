@@ -1,4 +1,5 @@
 # 单芯 NPU 专家链分段对照: gate/up 输出 (yall), h_all, partial y vs numpy (w4a8 语义)
+import os
 import ctypes, sys
 import numpy as np
 
@@ -31,7 +32,8 @@ def w4a8_rows(pk, sc, qx, sx, rows):  # 指定行的 w4a8 输出
     dots = np.einsum('ngk,gk->ng', qw.reshape(n, k // 128, 128), qx.reshape(k // 128, 128))
     return (dots.astype(np.float32) * fp16c(sc[rows]) * sx).sum(axis=1)
 
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 rng = np.random.default_rng(5)
 x16 = (rng.standard_normal(D) * 0.03).astype(np.float16)

@@ -4,7 +4,8 @@ import numpy as np
 
 LOCAL = '/root/local_llm/models/glm53_local'
 pos = int(sys.argv[1]) if len(sys.argv) > 1 else 1000000
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 logits = np.zeros(154880, dtype=np.float32)
 lp = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))

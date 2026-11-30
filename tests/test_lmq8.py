@@ -1,15 +1,17 @@
 # 验证加载时 lm_head Q8_0 量化: 引擎 GPU 产出 (标准 Q8_0 量化 + k_repack_q8 行内重排) vs numpy 复刻 ggml 语义+同一置换, gguf-py 官方解码器交叉验证
+import os
 import ctypes, sys
 import numpy as np
 
-sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+sys.path.insert(0, f'{ROOT}/vendor')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
 LOCAL = '/root/local_llm/models/glm53_local'
 VOCAB, D = 154880, 6144
 RB = D // 32 * 34
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_dbg_lmq8.argtypes = [ctypes.c_uint64, ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint8)]
 w = np.memmap(f'{LOCAL}/cuda/lm_head.fp16.bin', dtype=np.float16, mode='r', shape=(VOCAB, D))

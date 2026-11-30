@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # GLM-5.3 本地推理 CLI (里程碑1: GPU + 专家盘上流式): python -u glm_chat.py "问题" [--max-tokens N] [--temp T] [--raw] [--effort low|medium|high|max]
+import os
 import argparse, ctypes, sys, time
 import numpy as np
 import jinja2
@@ -29,7 +30,8 @@ else:
 ids = tok.encode(text).ids
 print(f'ℹ️ prompt {len(ids)} 个 token: {repr(text[:120])}', file=sys.stderr)
 
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.abspath(__file__))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_reset()
 logits = np.zeros(VOCAB, dtype=np.float32)

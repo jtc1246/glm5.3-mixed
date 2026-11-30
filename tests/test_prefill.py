@@ -1,4 +1,5 @@
 # glm_prefill (chunk 批量) vs glm_step (逐 token) 一致性: logits 对照 + 贪心续写对照 + KV 行对照 + 长 ctx 捞针
+import os
 import ctypes, sys, time
 import numpy as np
 from tokenizers import Tokenizer
@@ -8,7 +9,8 @@ MODEL = '/root/local_llm/models/glm53_pollard_gptq'
 VOCAB = 154880
 EOS = {154820, 154827, 154829}
 tok = Tokenizer.from_file(f'{MODEL}/tokenizer.json')
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 logits = np.zeros(VOCAB, dtype=np.float32)
 lp = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))

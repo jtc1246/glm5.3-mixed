@@ -1,5 +1,6 @@
 # NPU prefill chunk FFN (k_pf_moe/k_pf_red) 数值对照: 单芯 partial vs numpy (fp16 反量化语义)
 # 芯 0 切片: gate/up 取行 [0,256), down 取 k 列 [0,256); 专家槽 slot = 专家号-12
+import os
 import ctypes, sys
 import numpy as np
 
@@ -37,7 +38,8 @@ def ref_chip0(moe, assign, x16):  # assign: {slot: [(tok, w), ...]}; 返回 y [T
             y[tok] += d_w[:, 0:256] @ h  # down k 列 [0,256)
     return y
 
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 rng = np.random.default_rng(3)
 

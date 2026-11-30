@@ -1,4 +1,5 @@
 # 大规模捞针: 批量 prefill 到 ~20k ctx (针在深处), DSA 全程激活, 验证长上下文端到端 + 速度
+import os
 import ctypes, sys, time
 import numpy as np
 import jinja2
@@ -24,7 +25,8 @@ tpl = env.from_string(open(f'{MODEL}/chat_template.jinja', encoding='utf-8').rea
 text = tpl.render(messages=[{'role': 'user', 'content': body + '\n\n' + Q}], add_generation_prompt=True, reasoning_effort='low')
 ids = tok.encode(text).ids
 print(f'ℹ️ prompt {len(ids)} 个 token, 针在约 1/4 处', file=sys.stderr)
-lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
+lib = ctypes.CDLL(f'{ROOT}/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 lib.glm_reset()
 logits = np.zeros(VOCAB, dtype=np.float32)
