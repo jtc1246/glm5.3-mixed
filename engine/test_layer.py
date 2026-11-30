@@ -3,6 +3,8 @@ import ctypes, sys
 import numpy as np
 
 sys.path.insert(0, '/root/local_llm/glm5.3-mixed/vendor')
+sys.path.insert(0, '/root/local_llm/glm5.3-mixed/engine')
+import fp8_ref as fp8
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
@@ -72,9 +74,15 @@ def ref_forward(tokens, n_layers):  # 返回最后一个 token 在 n_layers 深�
             q = (dq_attn(L, 'q_b') @ qah.astype(np.float32)).reshape(NH, QKH)
             kva = dq_attn(L, 'kv_a') @ xh.astype(np.float32)
             q[:, 192:] = rope_rot(q[:, 192:], pos)
-            kr = rope_rot(kva[512:], pos).astype(np.float16)
-            ckv = rms(kva[:512], nr[2 * D + QL:], 1e-6)
-            row = np.concatenate([ckv, kr])  # f16 [576]
+            kr = rope_rot(kva[512:], pos)
+            ckv = kva[:512] * (1.0 / np.sqrt((kva[:512].astype(np.float64) * kva[:512]).mean().astype(np.float32) + 1e-6)) * nr[2 * D + QL:]
+            row = fp8.roundtrip(np.concatenate([ckv, kr]).astype(np.float32))  # 引擎 KV 为 f32 直转 e4m3
+            if ROWCMP:  # 诊断: 与引擎真实行比对 e4m3 字节 (ULP 边界翻转统计), 并改用引擎行继续
+                eng = np.zeros(576, dtype=np.uint8)
+                lib.glm_dbg_kvrow(L, pos, eng.ctypes.data_as(ctypes.c_void_p))
+                nbad = int((eng != fp8.encode(np.concatenate([ckv, kr]).astype(np.float32))).sum())
+                if nbad: print(f'  L{L} pos{pos}: 行字节差 {nbad}/576')
+                row = fp8.decode(eng)
             if len(G_cache[L]) == pos: G_cache[L].append(row)
             else: G_cache[L][pos] = row
             kvb = dq_attn(L, 'kv_b').astype(np.float16).reshape(NH, 448, KVL)  # 引擎常驻 f16
@@ -135,6 +143,8 @@ def ref_forward(tokens, n_layers):  # 返回最后一个 token 在 n_layers 深�
             x += f_out
     return x
 
+import os
+ROWCMP = os.environ.get('GLM_TEST_ROWCMP') == '1'
 lib = ctypes.CDLL('/root/local_llm/glm5.3-mixed/engine/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 tokens = [109377, 11]  # "你好" ","
@@ -147,5 +157,5 @@ for n_layers in [1, 4]:
         xr = ref_forward(tokens[:upto], n_layers)
         rel = np.abs(xe - xr).max() / np.abs(xr).max()
         cos = float(xe @ xr / np.linalg.norm(xe) / np.linalg.norm(xr))
-        print(f'层数 {n_layers} tokens {upto}: 最大相对误差 {rel:.3e}, cos {cos:.8f} {"✅" if rel < 5e-3 else "❌"}')
+        print(f'层数 {n_layers} tokens {upto}: 最大相对误差 {rel:.3e}, cos {cos:.8f} {"✅" if rel < 1e-2 else "❌"}')  # 阈 1e-2: fp8 KV 行在舍入边界对输入 ULP 敏感 (每行 1-3 字节翻档, GLM_TEST_ROWCMP=1 可验证), 换用引擎行后 <=1e-3
 print('完成')

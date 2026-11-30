@@ -72,6 +72,11 @@ template <class... A> void launch(CUfunction f, unsigned gx, unsigned gy, unsign
     ck(cuLaunchKernel(f, gx, gy, 1, block, 1, 1, 0, G_stream, params, nullptr), "cuLaunchKernel");
 }
 
+template <class... A> void launch3(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned block, A... args) { // 三维 grid 版
+    void* params[] = {(void*)&args..., nullptr};
+    ck(cuLaunchKernel(f, gx, gy, gz, block, 1, 1, 0, G_stream, params, nullptr), "cuLaunchKernel3");
+}
+
 } // namespace Cu
 } // namespace
 

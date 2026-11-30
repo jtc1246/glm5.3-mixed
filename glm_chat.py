@@ -35,10 +35,9 @@ lib.glm_reset()
 logits = np.zeros(VOCAB, dtype=np.float32)
 lp = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 t0 = time.time()
-for i, t in enumerate(ids):
-    lib.glm_step(t, lp if i == len(ids) - 1 else None)
-    print(f'\rℹ️ prefill {i+1}/{len(ids)} ({(time.time()-t0)/(i+1)*1000:.0f}ms/tok)', end='', file=sys.stderr, flush=True)
-print('', file=sys.stderr)
+ids_c = np.array(ids, dtype=np.int32)
+lib.glm_prefill(ids_c.ctypes.data_as(ctypes.c_void_p), len(ids), lp)  # chunk 批量 prefill
+print(f'ℹ️ prefill {len(ids)} tok, {len(ids)/(time.time()-t0):.0f} tok/s', file=sys.stderr)
 out_ids = []
 printed = ''
 t1 = time.time()
