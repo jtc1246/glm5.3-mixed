@@ -6,6 +6,7 @@ namespace {
 
 constexpr float THETA = 8e6f;
 constexpr int N_HEAD = 64, QK_NOPE = 192, ROPE = 64, QK_HD = 256, V_HD = 256, KV_LORA = 512, KV_DIM = 576, KVB_ROW = 448; // kv_b 每头 448 行 (192 k_nope + 256 v)
+constexpr uint64_t EXP_P = 6291456, EXP_S = 196608; // 驻留专家槽内布局 (与 glm.cpp 一致): [gate_p|up_p|down_p|gate_s|up_s|down_s]
 
 __device__ __forceinline__ float h2f(uint16_t h) { return __half2float(__ushort_as_half(h)); }
 __device__ __forceinline__ float bf2f(uint16_t b) { // bf16 -> f32
@@ -355,8 +356,21 @@ __global__ void __launch_bounds__(1024) k_norm_only(const float* x, const float*
     for (int i = threadIdx.x; i < n; i += 1024) y[i] = __float2half(x[i] * inv * w[i]);
 }
 
-__global__ void k_embed(const __half* E, int token, float* x, int n) {
+__global__ void k_embed(const __half* E, const int* tokp, float* x, int n) { // token 设备常驻 (graph 可重放)
+    int token = *tokp;
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) x[i] = __half2float(E[(uint64_t)token * n + i]);
+}
+
+// GPU 侧 doorbell (graph 内的 host 汇合点): 自旋等映射 pinned 的 flag >= *base + off
+__global__ void k_spin_ge(const int* flag, const int* base, int off) {
+    int target = *base + off;
+    while (*(volatile const int*)flag < target) __nanosleep(1000);
+}
+
+// 写 flag = *base + off (graph 可重放的尾字, base 设备常驻)
+__global__ void k_flag_dev(int* dst, const int* base, int off) {
+    __threadfence_system();
+    *(volatile int*)dst = *base + off;
 }
 
 
@@ -383,10 +397,9 @@ __device__ __forceinline__ float fp16c(uint16_t b) { // bf16 scale -> f32 -> fp1
     return __half2float(h);
 }
 
-// w4a8: y[row] = (acc?y:0) + wgt * Σ_g fp16c(s_w[g]) * sx[g] * Σ_i (nib-8)*qx; 每 warp 一行, 半 warp 处理一组 (16 个 u32)
-__global__ void __launch_bounds__(128) k_gemv_w4a8(const uint32_t* P, const uint16_t* S, const int8_t* qx, const float* sx, int k, int n, float* y, float wgt, int acc_flag) {
-    int row = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31, half_id = lane >> 4, hl = lane & 15;
-    if (row >= n) return;
+// w4a8 行内积: Σ_g fp16c(s_w[g]) * sx[g] * Σ_i (nib-8)*qx; 整 warp 参与, 半 warp 处理一组 (16 个 u32), 返回值 lane0 有效
+__device__ __forceinline__ float w4a8_row_dot(const uint32_t* P, const uint16_t* S, const int8_t* qx, const float* sx, int k, int row) {
+    int lane = threadIdx.x & 31, half_id = lane >> 4, hl = lane & 15;
     const uint32_t* p = P + (uint64_t)row * (k / 8);
     const uint16_t* s = S + (uint64_t)row * (k / 128);
     const int* qx4 = (const int*)qx;
@@ -403,7 +416,61 @@ __global__ void __launch_bounds__(128) k_gemv_w4a8(const uint32_t* P, const uint
         if (hl == 0) acc += (float)ig * fp16c(s[g]) * sx[g];
     }
     for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
-    if (lane == 0) y[row] = (acc_flag ? y[row] : 0.0f) + wgt * acc;
+    return acc;
+}
+
+__global__ void __launch_bounds__(128) k_gemv_w4a8(const uint32_t* P, const uint16_t* S, const int8_t* qx, const float* sx, int k, int n, float* y, float wgt, int acc_flag) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n) return;
+    float acc = w4a8_row_dot(P, S, qx, sx, k, row);
+    if ((threadIdx.x & 31) == 0) y[row] = (acc_flag ? y[row] : 0.0f) + wgt * acc;
+}
+
+// ---- GPU 驻留专家查表 kernel 组 (graph 固定节点, 命中数/指针从映射 pinned 表读, 零命中早退) ----
+// 表布局 (每层 128B): [cnt i32][pad i32][槽内字节偏移 i64 x8][路由权重 f32 x8]
+__global__ void __launch_bounds__(128) k_res_gu(const uint8_t* res, const uint8_t* tab, const int8_t* qx, const float* sx, int k, float* g8, float* u8) {
+    int cnt = *(const int*)tab;
+    if (!cnt) return;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const long long* off = (const long long*)(tab + 8);
+    for (int i = 0; i < cnt; i++) {
+        const uint8_t* ep = res + off[i];
+        float g = w4a8_row_dot((const uint32_t*)ep, (const uint16_t*)(ep + 3 * EXP_P), qx, sx, k, row);
+        float u = w4a8_row_dot((const uint32_t*)(ep + EXP_P), (const uint16_t*)(ep + 3 * EXP_P + EXP_S), qx, sx, k, row);
+        if ((threadIdx.x & 31) == 0) { g8[i * 2048 + row] = g; u8[i * 2048 + row] = u; }
+    }
+}
+
+// silu+mul 过 f16 + per-128 int8 量化 (与 k_silu_mul + k_quant8 逐位一致); grid (16, 8), blockIdx.y = 命中槽
+__global__ void __launch_bounds__(128) k_res_siluq(const uint8_t* tab, const float* g8, const float* u8, int8_t* h8, float* hs) {
+    int i = blockIdx.y;
+    if (i >= *(const int*)tab) return;
+    int g = blockIdx.x, tid = threadIdx.x;
+    __shared__ float red[4];
+    float gv = g8[i * 2048 + g * 128 + tid];
+    float v = __half2float(__float2half(gv / (1.0f + expf(-gv)) * u8[i * 2048 + g * 128 + tid]));
+    float a = fabsf(v);
+    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
+    if ((tid & 31) == 0) red[tid >> 5] = a;
+    __syncthreads();
+    float amax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
+    amax = fmaxf(amax, 1e-30f);
+    if (tid == 0) hs[i * 16 + g] = amax / 127.0f;
+    h8[i * 2048 + g * 128 + tid] = (int8_t)__float2int_rn(v * (127.0f / amax));
+}
+
+__global__ void __launch_bounds__(128) k_res_down(const uint8_t* res, const uint8_t* tab, const int8_t* h8, const float* hs, float* y) {
+    int cnt = *(const int*)tab;
+    if (!cnt) return;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const long long* off = (const long long*)(tab + 8);
+    const float* w = (const float*)(tab + 72);
+    float acc = 0;
+    for (int i = 0; i < cnt; i++) {
+        const uint8_t* ep = res + off[i];
+        acc += w[i] * w4a8_row_dot((const uint32_t*)(ep + 2 * EXP_P), (const uint16_t*)(ep + 3 * EXP_P + 2 * EXP_S), h8 + i * 2048, hs + i * 16, 2048, row);
+    }
+    if ((threadIdx.x & 31) == 0) y[row] += acc;
 }
 
 __global__ void k_copyf(float* dst, const float* src, int n) { // 设备 -> 映射 pinned 合并写 (替代同步 d2h)
@@ -428,8 +495,10 @@ __global__ void k_silu_mul(const float* g, const float* u, __half* h, int n) {
 
 // rope + kv 子空间 norm 融合 (qwen k_qk_rope 同款思路), 一次 launch 完成 cache 行写入; grid 18 x 128:
 // block 0..15 每块 4 头 q rope (interleave 读入, 去交织写出, 与官方 bit 一致); block 16 warp0: kva rope 段; block 17: kva[0..512] rmsnorm -> cache_row
-__global__ void __launch_bounds__(128) k_rope_kv(float* q, const float* kva, const float* w, __half* cache_row, int pos, float eps) {
+__global__ void __launch_bounds__(128) k_rope_kv(float* q, const float* kva, const float* w, __half* cache_l, const int* posp, float eps) {
     int b = blockIdx.x, lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
+    int pos = *posp;
+    __half* cache_row = cache_l + (size_t)pos * KV_DIM; // pos 设备常驻, 缓存行指针在核内算
     if (b < 16) {
         int h = b * 4 + wp;
         float inv = powf(THETA, -2.0f * lane / ROPE);
@@ -487,11 +556,12 @@ __global__ void __launch_bounds__(128) k_q_latent(const __half* wt, const float*
     if (l16 == 1 && j < ROPE) q_comb[h * KV_DIM + KV_LORA + j] = q[h * QK_HD + QK_NOPE + j]; // rope 段透传
 }
 
-// 全注意力 (里程碑1, ctx<=2048 与 DSA 等价): 每 block 一个头; smem: q[576] + scores[n_tok]
-__global__ void __launch_bounds__(128) k_attn(const __half* cache, const float* q_comb, float* o_latent, int n_tok, float scale) {
+// 全注意力 (里程碑1, ctx<=2048 与 DSA 等价): 每 block 一个头; smem: q[576] + scores[MAX_CTX] (固定大小, n_tok 设备常驻)
+__global__ void __launch_bounds__(128) k_attn(const __half* cache, const float* q_comb, float* o_latent, const int* posp, float scale) {
     extern __shared__ float sm[]; // [576 q] [n_tok scores]
     __shared__ float red[4];
     int h = blockIdx.x, tid = threadIdx.x;
+    int n_tok = *posp + 1;
     float* sq = sm;
     float* sp = sm + KV_DIM;
     for (int i = tid; i < KV_DIM; i += 128) sq[i] = q_comb[h * KV_DIM + i];

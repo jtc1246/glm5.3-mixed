@@ -56,7 +56,20 @@ float* G_xmir = nullptr; // xh 的 f32 镜像 (映射 pinned, add_norm 直写, C
 CUdeviceptr G_xmir_d = 0;
 alignas(64) uint8_t G_repaux[4 * 6144 + 48 * 8 * 3 * 4]; // CPU 预量化的 [xrep|xaux] (main 写, worker 读)
 CUdeviceptr G_logits_hd = 0; // G_logits_h 的设备映射指针 (末尾多一个 i32 尾字)
-int G_route_seq = 0, G_logits_seq = 0;
+// ---- CUDA Graph 体系 (照搬 qwen_cuda: 整 token 捕获一次, 每 token 重放; 动态量设备常驻, host 汇合点用 GPU doorbell) ----
+CUdeviceptr G_dyn = 0; // 设备常驻 [token, pos, base] i32x3, 每 token 一次 h2d
+int32_t* G_dyn_h = nullptr; // 上传 staging (pinned)
+uint8_t* G_restab_h = nullptr; // 驻留专家表 (映射 pinned) [75][128B]: [cnt][pad][off i64 x8][w f32 x8]
+CUdeviceptr G_restab_d = 0;
+int32_t* G_fl_route = nullptr; // host→GPU 旗: 层 m 路由表已写 (值 = base+m)
+CUdeviceptr G_fl_route_d = 0;
+int32_t* G_fl_red = nullptr; // host→GPU 旗: 层 m 的 NPU 归约已写进 G_red
+CUdeviceptr G_fl_red_d = 0;
+CUdeviceptr G_rg = 0, G_ru = 0, G_rh8 = 0, G_rhs = 0; // 驻留专家 g/u/h8/hs 缓冲 (x8 槽)
+int G_fbase = 0; // 本 token 旗基准 (每 token +128, 单调)
+CUgraphExec G_graph[2] = {}; // [prefill 无 logits / decode 有 logits]
+bool G_graph_on = false, G_capturing = false;
+CUfunction F_spin, F_flag_dev, F_res_gu, F_res_siluq, F_res_down;
 vector<float> G_bias; // e_score_correction_bias, host [75][256]
 vector<int> G_expfd; // 75 个专家文件 fd
 int G_pos = 0;
@@ -66,8 +79,8 @@ bool G_prof_on = false;
 int G_prof_lv = 0;
 double G_pa[8] = {}; // attention 细分: 0 qa/qb/kva 1 rope/norm 2 q_latent 3 attn 4 uv 5 o_proj
 double G_p3[3] = {}; // lv3: 三连内部 0 qa+kva 1 norm 2 qb
-inline void pa(int i, double& tp) { if (G_prof_lv < 2) return; Cu::sync(); double n = now_s(); G_pa[i] += n - tp; tp = n; }
-inline void p3(int i, double& tp) { if (G_prof_lv < 3) return; Cu::sync(); double n = now_s(); G_p3[i] += n - tp; tp = n; }
+inline void pa(int i, double& tp) { if (G_prof_lv < 2 || G_capturing) return; Cu::sync(); double n = now_s(); G_pa[i] += n - tp; tp = n; }
+inline void p3(int i, double& tp) { if (G_prof_lv < 3 || G_capturing) return; Cu::sync(); double n = now_s(); G_p3[i] += n - tp; tp = n; }
 inline double pf() { return G_prof_on ? now_s() : 0; }
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); } // NOLINT
 
@@ -177,12 +190,48 @@ void read_experts(int moe_idx, const int* eids) {
     for (auto& t : ths) t.join();
 }
 
+float G_fb_w[TOPK]; // 回退模式 (GLM_NPU=0) 的 8 个专家权重
+
+// 自旋等层 m 的 gate 分数 -> CPU top8 -> 填驻留专家表 + 置路由旗 -> CPU 预量化 + NPU 发布 (回退模式改为读盘)
+void route_layer(int m) {
+    while (*(volatile int32_t*)(G_scores_h + N_EXP) < G_fbase + m) _mm_pause();
+    float s[N_EXP];
+    int idx[N_EXP];
+    for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-G_scores_h[i])); idx[i] = i; }
+    const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
+    std::partial_sort(idx, idx + TOPK, idx + N_EXP, [&](int a2, int b2) { return s[a2] + bias[a2] > s[b2] + bias[b2]; });
+    float wsum = 1e-20f;
+    for (int i = 0; i < TOPK; i++) wsum += s[idx[i]];
+    int npu_slots[TOPK];
+    float npu_wv[TOPK];
+    uint8_t* tab = G_restab_h + (uint64_t)m * 128;
+    long long* toff = (long long*)(tab + 8);
+    float* tw = (float*)(tab + 72);
+    int n_gpu = 0;
+    for (int i = 0; i < TOPK; i++) {
+        int e = idx[i];
+        float w = s[e] / wsum * ROUTE_SCALE;
+        G_fb_w[i] = w;
+        if (e < 12) { npu_slots[i] = 0; npu_wv[i] = 0; toff[n_gpu] = (long long)(((uint64_t)m * 12 + e) * EXP_SLOT); tw[n_gpu++] = w; }
+        else { npu_slots[i] = e - 12; npu_wv[i] = w; }
+    }
+    *(volatile int*)tab = n_gpu;
+    *(volatile int32_t*)G_fl_route = G_fbase + m; // 表就绪 (graph 模式 GPU doorbell 等这个)
+    if (Npu::G_npu_on) {
+        Npu::qx8_host(G_xmir, D, G_repaux);
+        Npu::publish(m, npu_slots, npu_wv, G_repaux);
+    } else {
+        read_experts(m, idx); // 回退: 盘 -> pinned (8 线程)
+        Cu::h2d(G_expd, G_exph, TOPK * EXP_SLOT);
+    }
+}
+
 void attention(int L) {
     double tp = G_prof_lv >= 2 ? now_s() : 0;
     CUdeviceptr base = G_attn + ATTN_L * L;
     CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
     double t3 = 0;
-    if (G_prof_lv >= 3) { Cu::sync(); t3 = now_s(); } // 先清掉前面 add_norm 的尾巴, qa+kva 段只含自己
+    if (G_prof_lv >= 3 && !G_capturing) { Cu::sync(); t3 = now_s(); } // 先清掉前面 add_norm 的尾巴, qa+kva 段只含自己
     Cu::launch(F_gemv_q4k2, 2048 + 576, 1, 128, base, RB_D, 2048, G_qa, base + OFF_KVA, RB_D, 576, G_kva, D, G_xh); // q_a + kv_a 合并 + split-k (行少, 每行 4 warp)
     p3(0, t3);
     Cu::launch(F_norm_only, 1, 1, 1024, G_qa, norms_l + (uint64_t)(D + D) * 4, G_qah, Q_LORA, EPS_SUB);
@@ -190,16 +239,16 @@ void attention(int L) {
     Cu::launch(F_gemv_q4k, (16384 + 1) / 2, 1, 64, base + OFF_QB, RB_QL, Q_LORA, 16384, G_qah, G_q);
     p3(2, t3);
     pa(0, tp);
-    CUdeviceptr cache_l = G_cache + (uint64_t)L * MAX_CTX * KV_DIM * 2, crow = cache_l + (uint64_t)G_pos * KV_DIM * 2;
-    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, crow, G_pos, EPS_SUB); // rope + kv norm 融合
+    CUdeviceptr cache_l = G_cache + (uint64_t)L * MAX_CTX * KV_DIM * 2;
+    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, G_dyn + 4, EPS_SUB); // rope + kv norm 融合, pos 设备常驻
     pa(1, tp);
     CUdeviceptr kvb = base + OFF_KVB; // uv 用 q4_K 原位; q_latent 用加载时转置的 f16 k 部分
     Cu::launch(F_q_latent, N_HEAD * KV_LORA / 8, 1, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, G_q, G_qc);
     pa(2, tp);
-    int n_tok = G_pos + 1;
-    unsigned smem = (KV_DIM + n_tok) * 4;
+    unsigned smem = (KV_DIM + MAX_CTX) * 4; // smem 固定上限, n_tok 设备常驻 (graph 可重放)
     float scale = SCALE;
-    void* ap[] = {&cache_l, &G_qc, &G_olat, &n_tok, &scale, nullptr};
+    CUdeviceptr posp = G_dyn + 4;
+    void* ap[] = {&cache_l, &G_qc, &G_olat, &posp, &scale, nullptr};
     Cu::ck(cuLaunchKernel(F_attn, N_HEAD, 1, 1, 128, 1, 1, smem, Cu::G_stream, ap, nullptr), "k_attn");
     pa(3, tp);
     Cu::launch(F_attn_uv, 256 / 4, N_HEAD, 128, kvb, RB_KVL, G_olat, G_att16);
@@ -217,50 +266,29 @@ void ffn(int L) { // 结果写 G_fout
     }
     int m = L - N_DENSE;
     double t1 = pf();
-    G_route_seq++;
     Cu::launch(F_gemv_f32w, N_EXP / 4, 1, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, G_xh, G_scores_d); // 分数直写映射 pinned
-    Cu::launch(F_flag, 1, 1, 1, G_scores_d + (uint64_t)N_EXP * 4, G_route_seq);
+    Cu::launch(F_flag_dev, 1, 1, 1, G_scores_d + (uint64_t)N_EXP * 4, G_dyn + 8, m);
     CUdeviceptr b = G_shared + SHARED_L * m; // 共享专家 + x 量化不依赖路由, 自旋前发出 (覆盖写 G_fout)
     Cu::launch(F_gemv_glu, (FF_EXP + 1) / 2, 1, 64, b, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, G_xh, G_h16); // gate+up+silu 一次 launch
     Cu::launch(F_gemv_q4k, (D + 1) / 2, 1, 64, b + (uint64_t)FF_EXP * RB_D * 2, RB_FFE, FF_EXP, D, G_h16, G_fout);
     Cu::launch(F_quant8, D / 128, 1, 128, G_xh, G_xq8, G_xsx, D); // w4a8: x 量化一次 (与 NPU qx8 同语义)
-    while (*(volatile int32_t*)(G_scores_h + N_EXP) < G_route_seq) _mm_pause(); // 自旋等分数落地
-    float s[N_EXP]; // top8 是 256 元素的一维操作, CPU 算 (~3µs), 别上 GPU
-    int idx[N_EXP];
-    for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-G_scores_h[i])); idx[i] = i; }
-    const float* bias = G_bias.data() + (uint64_t)m * N_EXP;
-    std::partial_sort(idx, idx + TOPK, idx + N_EXP, [&](int a2, int b2) { return s[a2] + bias[a2] > s[b2] + bias[b2]; });
-    float wsum = 1e-20f;
-    for (int i = 0; i < TOPK; i++) wsum += s[idx[i]];
-    int npu_slots[TOPK];
-    float npu_wv[TOPK];
-    int gpu_hits[TOPK], n_gpu = 0;
-    float gpu_w[TOPK];
-    for (int i = 0; i < TOPK; i++) {
-        int e = idx[i];
-        float w = s[e] / wsum * ROUTE_SCALE;
-        if (e < 12) { npu_slots[i] = 0; npu_wv[i] = 0; gpu_hits[n_gpu] = e; gpu_w[n_gpu++] = w; }
-        else { npu_slots[i] = e - 12; npu_wv[i] = w; }
-    }
-    if (Npu::G_npu_on) { // x 在 CPU 预量化 (AVX512, 与片上 k_qx8 逐字节一致), worker 只搬运
-        Npu::qx8_host(G_xmir, D, G_repaux);
-        Npu::publish(m, npu_slots, npu_wv, G_repaux);
-    } else {
-        read_experts(m, idx); // 回退: 盘 -> pinned (8 线程)
-        Cu::h2d(G_expd, G_exph, TOPK * EXP_SLOT);
-    }
+    route_layer(m); // 自旋分数 -> top8 -> 填驻留表 -> 发布 NPU (回退模式读盘)
     double t2 = pf();
     if (G_prof_on) G_prof[1] += t2 - t1;
-    int n_run = Npu::G_npu_on ? n_gpu : TOPK;
-    for (int i = 0; i < n_run; i++) { // GPU 侧专家累加 (w4a8): NPU 模式只算驻留命中, 回退模式算全部 8 个
-        float w = Npu::G_npu_on ? gpu_w[i] : s[idx[i]] / wsum * ROUTE_SCALE;
-        CUdeviceptr ep = Npu::G_npu_on ? G_resident + ((uint64_t)m * 12 + gpu_hits[i]) * EXP_SLOT : G_expd + i * EXP_SLOT;
-        CUdeviceptr es = ep + 3 * EXP_P;
-        Cu::launch(F_w4a8, FF_EXP / 4, 1, 128, ep, es, G_xq8, G_xsx, D, FF_EXP, G_g, 1.0f, 0);
-        Cu::launch(F_w4a8, FF_EXP / 4, 1, 128, ep + EXP_P, es + EXP_S, G_xq8, G_xsx, D, FF_EXP, G_u, 1.0f, 0);
-        Cu::launch(F_silu_mul, 8, 1, 256, G_g, G_u, G_h16, FF_EXP);
-        Cu::launch(F_quant8, FF_EXP / 128, 1, 128, G_h16, G_hq8, G_hsx, FF_EXP);
-        Cu::launch(F_w4a8, D / 4, 1, 128, ep + 2 * EXP_P, es + 2 * EXP_S, G_hq8, G_hsx, FF_EXP, D, G_fout, w, 1);
+    if (Npu::G_npu_on) { // 驻留命中: 查表 kernel 组 (graph 固定节点同款)
+        Cu::launch(F_res_gu, FF_EXP / 4, 1, 128, G_resident, G_restab_d + (uint64_t)m * 128, G_xq8, G_xsx, D, G_rg, G_ru);
+        Cu::launch(F_res_siluq, FF_EXP / 128, 8, 128, G_restab_d + (uint64_t)m * 128, G_rg, G_ru, G_rh8, G_rhs);
+        Cu::launch(F_res_down, (D + 3) / 4, 1, 128, G_resident, G_restab_d + (uint64_t)m * 128, G_rh8, G_rhs, G_fout);
+    } else {
+        for (int i = 0; i < TOPK; i++) { // 回退: 全部 8 个专家走 G_expd
+            float w = G_fb_w[i];
+            CUdeviceptr ep = G_expd + i * EXP_SLOT, es = ep + 3 * EXP_P;
+            Cu::launch(F_w4a8, FF_EXP / 4, 1, 128, ep, es, G_xq8, G_xsx, D, FF_EXP, G_g, 1.0f, 0);
+            Cu::launch(F_w4a8, FF_EXP / 4, 1, 128, ep + EXP_P, es + EXP_S, G_xq8, G_xsx, D, FF_EXP, G_u, 1.0f, 0);
+            Cu::launch(F_silu_mul, 8, 1, 256, G_g, G_u, G_h16, FF_EXP);
+            Cu::launch(F_quant8, FF_EXP / 128, 1, 128, G_h16, G_hq8, G_hsx, FF_EXP);
+            Cu::launch(F_w4a8, D / 4, 1, 128, ep + 2 * EXP_P, es + 2 * EXP_S, G_hq8, G_hsx, FF_EXP, D, G_fout, w, 1);
+        }
     }
     double t3 = pf();
     if (G_prof_on) G_prof[3] += t3 - t2;
@@ -278,6 +306,77 @@ void ffn(int L) { // 结果写 G_fout
     }
 }
 
+void ffn_enqueue(int L) { // graph 捕获用: 纯发射, host 依赖处用 GPU doorbell
+    if (L < N_DENSE) {
+        CUdeviceptr b = G_dense + DENSE_L * L;
+        Cu::launch(F_gemv_glu, (FF_DENSE + 1) / 2, 1, 64, b, b + (uint64_t)FF_DENSE * RB_D, RB_D, D, FF_DENSE, G_xh, G_h16);
+        Cu::launch(F_gemv_q4k, (D + 1) / 2, 1, 64, b + (uint64_t)FF_DENSE * RB_D * 2, RB_FFD, FF_DENSE, D, G_h16, G_fout);
+        return;
+    }
+    int m = L - N_DENSE;
+    Cu::launch(F_gemv_f32w, N_EXP / 4, 1, 128, G_gate + (uint64_t)m * N_EXP * D * 4, D, N_EXP, G_xh, G_scores_d);
+    Cu::launch(F_flag_dev, 1, 1, 1, G_scores_d + (uint64_t)N_EXP * 4, G_dyn + 8, m);
+    CUdeviceptr b = G_shared + SHARED_L * m;
+    Cu::launch(F_gemv_glu, (FF_EXP + 1) / 2, 1, 64, b, b + (uint64_t)FF_EXP * RB_D, RB_D, D, FF_EXP, G_xh, G_h16);
+    Cu::launch(F_gemv_q4k, (D + 1) / 2, 1, 64, b + (uint64_t)FF_EXP * RB_D * 2, RB_FFE, FF_EXP, D, G_h16, G_fout);
+    Cu::launch(F_quant8, D / 128, 1, 128, G_xh, G_xq8, G_xsx, D);
+    Cu::launch(F_spin, 1, 1, 32, G_fl_route_d, G_dyn + 8, m); // 等 host 写完本层驻留表
+    Cu::launch(F_res_gu, FF_EXP / 4, 1, 128, G_resident, G_restab_d + (uint64_t)m * 128, G_xq8, G_xsx, D, G_rg, G_ru);
+    Cu::launch(F_res_siluq, FF_EXP / 128, 8, 128, G_restab_d + (uint64_t)m * 128, G_rg, G_ru, G_rh8, G_rhs);
+    Cu::launch(F_res_down, (D + 3) / 4, 1, 128, G_resident, G_restab_d + (uint64_t)m * 128, G_rh8, G_rhs, G_fout);
+}
+
+void enqueue_token(bool logits) { // 整 token 纯 GPU 发射序列 (捕获成 CUDA Graph, 每 token 重放)
+    Cu::launch(F_embed, 48, 1, 256, G_embed, G_dyn, G_x, D);
+    CUdeviceptr pending = 0;
+    int prev_m = -1;
+    for (int L = 0; L < N_LAYER; L++) {
+        CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
+        if (prev_m >= 0) Cu::launch(F_spin, 1, 1, 32, G_fl_red_d, G_dyn + 8, prev_m); // 等上一 MoE 层 NPU 归约落地
+        Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, prev_m >= 0 ? G_red_d : (CUdeviceptr)0, norms_l, G_xh, (CUdeviceptr)0, D, EPS_LN);
+        attention(L);
+        CUdeviceptr mir = L >= N_DENSE ? G_xmir_d : (CUdeviceptr)0;
+        Cu::launch(F_add_norm, 1, 1, 1024, G_x, G_aout, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, G_xh, mir, D, EPS_LN);
+        ffn_enqueue(L);
+        pending = G_fout;
+        if (L >= N_DENSE) prev_m = L - N_DENSE;
+    }
+    if (!logits) return; // prefill: 残差尾巴不消费 (与非 graph 路径一致)
+    Cu::launch(F_spin, 1, 1, 32, G_fl_red_d, G_dyn + 8, prev_m);
+    CUdeviceptr model_norm = G_norms + (uint64_t)NORM_F * 4 * N_LAYER;
+    Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, G_red_d, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
+    Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
+    Cu::launch(F_copyf, 48, 1, 256, G_logits_hd, G_logits, VOCAB);
+    Cu::launch(F_flag_dev, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_dyn + 8, 99);
+}
+
+void host_loop_token(int n_moe) { // graph 重放期间的 host 侧配套循环: 路由/NPU 发布/归约/旗语
+    for (int m = 0; m < n_moe; m++) {
+        double t1 = pf();
+        route_layer(m);
+        double t2 = pf();
+        if (G_prof_on) G_prof[1] += t2 - t1;
+        Npu::wait_layer(m);
+        double t4 = pf();
+        if (G_prof_on) G_prof[4] += t4 - t2;
+        for (int i = 0; i < D; i += 8) {
+            __m256 acc = _mm256_loadu_ps(Npu::G_chips[0].y_pin + i);
+            for (int c = 1; c < Npu::NCHIP; c++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[c].y_pin + i));
+            _mm256_storeu_ps(G_red + i, acc);
+        }
+        *(volatile int32_t*)G_fl_red = G_fbase + m;
+        if (G_prof_on) G_prof[5] += pf() - t4;
+    }
+}
+
+void prof_print() {
+    static int pn = 0;
+    if (++pn % 16) return;
+    fprintf(stderr, "ℹ️ prof(每token ms): attn %.1f route %.1f gpu专家 %.1f 等npu %.1f 归约 %.1f\n", G_prof[0] / pn * 1e3, G_prof[1] / pn * 1e3, G_prof[3] / pn * 1e3, G_prof[4] / pn * 1e3, G_prof[5] / pn * 1e3);
+    if (G_prof_lv >= 2) fprintf(stderr, "ℹ️ attn细分(ms): q4k三连 %.1f rope %.1f q_latent %.1f core %.1f uv %.1f o_proj %.1f\n", G_pa[0] / pn * 1e3, G_pa[1] / pn * 1e3, G_pa[2] / pn * 1e3, G_pa[3] / pn * 1e3, G_pa[4] / pn * 1e3, G_pa[5] / pn * 1e3);
+    if (G_prof_lv >= 3) fprintf(stderr, "ℹ️ 三连内部(ms): qa+kva %.2f norm %.2f qb %.2f\n", G_p3[0] / pn * 1e3, G_p3[1] / pn * 1e3, G_p3[2] / pn * 1e3);
+}
+
 } // namespace
 
 extern "C" {
@@ -289,6 +388,11 @@ void glm_init(const char* dir, int gpu) {
     F_gemv_q4k2 = Cu::func("k_gemv2_q4k_sk2");
     F_gemv_q4k_sk = Cu::func("k_gemv2_q4k_sk");
     F_gemv_glu = Cu::func("k_gemv2_glu");
+    F_spin = Cu::func("k_spin_ge");
+    F_flag_dev = Cu::func("k_flag_dev");
+    F_res_gu = Cu::func("k_res_gu");
+    F_res_siluq = Cu::func("k_res_siluq");
+    F_res_down = Cu::func("k_res_down");
     F_gemv_f16 = Cu::func("k_gemv_f16");
     F_gemv_f32w = Cu::func("k_gemv_f32w");
     F_gemv_i4 = Cu::func("k_gemv_i4");
@@ -372,6 +476,21 @@ void glm_init(const char* dir, int gpu) {
     G_red_d = Cu::devptr(G_red);
     G_xmir = (float*)Cu::alloc_pinned(D * 4);
     G_xmir_d = Cu::devptr(G_xmir);
+    G_dyn = Cu::alloc(16);
+    G_dyn_h = (int32_t*)Cu::alloc_pinned(16);
+    G_restab_h = (uint8_t*)Cu::alloc_pinned(75 * 128);
+    memset(G_restab_h, 0, 75 * 128);
+    G_restab_d = Cu::devptr(G_restab_h);
+    G_fl_route = (int32_t*)Cu::alloc_pinned(64);
+    *G_fl_route = 0;
+    G_fl_route_d = Cu::devptr(G_fl_route);
+    G_fl_red = (int32_t*)Cu::alloc_pinned(64);
+    *G_fl_red = 0;
+    G_fl_red_d = Cu::devptr(G_fl_red);
+    G_rg = Cu::alloc(8 * FF_EXP * 4);
+    G_ru = Cu::alloc(8 * FF_EXP * 4);
+    G_rh8 = Cu::alloc(8 * FF_EXP);
+    G_rhs = Cu::alloc(8 * (FF_EXP / 128) * 4);
     G_prof_lv = getenv("GLM_PROF") ? atoi(getenv("GLM_PROF")) : 0;
     G_prof_on = G_prof_lv > 0;
     const char* nv = getenv("GLM_NPU");
@@ -382,6 +501,21 @@ void glm_init(const char* dir, int gpu) {
     } else fprintf(stderr, "⚠️ GLM_NPU=0, 回退盘上流式专家\n");
     Cu::use();
     Cu::sync();
+    const char* ge = getenv("GLM_GRAPH");
+    if (Npu::G_npu_on && (!ge || atoi(ge) != 0)) { // 整 token CUDA Graph 捕获 (照搬 qwen_cuda), GLM_GRAPH=0 关闭
+        G_capturing = true;
+        for (int v = 0; v < 2; v++) {
+            Cu::ck(cuStreamBeginCapture(Cu::G_stream, CU_STREAM_CAPTURE_MODE_GLOBAL), "BeginCapture");
+            enqueue_token(v == 1);
+            CUgraph g;
+            Cu::ck(cuStreamEndCapture(Cu::G_stream, &g), "EndCapture");
+            Cu::ck(cuGraphInstantiate(&G_graph[v], g, 0), "GraphInstantiate");
+            cuGraphDestroy(g);
+        }
+        G_capturing = false;
+        G_graph_on = true;
+        fprintf(stderr, "ℹ️ 整 token CUDA Graph 已捕获 (GLM_GRAPH=0 关闭)\n");
+    }
     fprintf(stderr, "ℹ️ glm_init 完成 (%.1fs)\n", now_s() - t0);
 }
 
@@ -391,39 +525,47 @@ int glm_pos() { return G_pos; }
 // 前进一个 token; out_logits 非空时计算并返回 logits (VOCAB 个 f32), 空则跳过 lm_head (prompt 预填充用)
 void glm_step(int token, float* out_logits) {
     Cu::use();
-    if (Npu::G_npu_on) Npu::start_token(G_max_layers > N_DENSE ? G_max_layers - N_DENSE : 0);
     if (G_pos >= MAX_CTX) { fprintf(stderr, "❌ 超出 MAX_CTX=%d\n", MAX_CTX); _Exit(1); }
-    Cu::launch(F_embed, 48, 1, 256, G_embed, token, G_x, D);
+    G_fbase += 128; // 本 token 旗基准 (单调)
+    G_dyn_h[0] = token;
+    G_dyn_h[1] = G_pos;
+    G_dyn_h[2] = G_fbase;
+    Cu::h2d(G_dyn, G_dyn_h, 12); // 动态量一次上传 (流序在本 token 所有 kernel 之前)
+    int n_moe = G_max_layers > N_DENSE ? G_max_layers - N_DENSE : 0;
+    if (Npu::G_npu_on) Npu::start_token(n_moe);
+    if (G_graph_on && G_max_layers == N_LAYER) { // 整 token graph 重放 + host 配套循环
+        Cu::ck(cuGraphLaunch(G_graph[out_logits ? 1 : 0], Cu::G_stream), "cuGraphLaunch");
+        host_loop_token(n_moe);
+        if (G_prof_on) prof_print();
+        G_pos++;
+        if (!out_logits) return;
+        while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
+        memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
+        return;
+    }
+    Cu::launch(F_embed, 48, 1, 256, G_embed, G_dyn, G_x, D);
     CUdeviceptr pending = 0, pending_red = 0; // red = 上一 MoE 层的 NPU 归约 (pinned 零拷贝), 折进本层 add_norm
     for (int L = 0; L < G_max_layers; L++) {
         double ta = pf();
         CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
         Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, norms_l, G_xh, (CUdeviceptr)0, D, EPS_LN);
         attention(L);
-        CUdeviceptr mir = Npu::G_npu_on && L >= N_DENSE ? G_xmir_d : 0; // xh 镜像给 NPU 广播
+        CUdeviceptr mir = Npu::G_npu_on && L >= N_DENSE ? G_xmir_d : 0; // xh 镜像给 CPU qx8
         Cu::launch(F_add_norm, 1, 1, 1024, G_x, G_aout, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, G_xh, mir, D, EPS_LN);
         if (G_prof_on) { Cu::sync(); G_prof[0] += pf() - ta; }
         ffn(L);
         pending = G_fout;
         pending_red = Npu::G_npu_on && L >= N_DENSE ? G_red_d : 0;
     }
-    if (G_prof_on) {
-        static int pn = 0;
-        if (++pn % 16 == 0) {
-            fprintf(stderr, "ℹ️ prof(每token ms): attn %.1f route %.1f gpu专家 %.1f 等npu %.1f 归约 %.1f\n", G_prof[0] / pn * 1e3, G_prof[1] / pn * 1e3, G_prof[3] / pn * 1e3, G_prof[4] / pn * 1e3, G_prof[5] / pn * 1e3);
-            if (G_prof_lv >= 2) fprintf(stderr, "ℹ️ attn细分(ms): q4k三连 %.1f rope %.1f q_latent %.1f core %.1f uv %.1f o_proj %.1f\n", G_pa[0] / pn * 1e3, G_pa[1] / pn * 1e3, G_pa[2] / pn * 1e3, G_pa[3] / pn * 1e3, G_pa[4] / pn * 1e3, G_pa[5] / pn * 1e3);
-            if (G_prof_lv >= 3) fprintf(stderr, "ℹ️ 三连内部(ms): qa+kva %.2f norm %.2f qb %.2f\n", G_p3[0] / pn * 1e3, G_p3[1] / pn * 1e3, G_p3[2] / pn * 1e3);
-        }
-    }
+    if (G_prof_on) prof_print();
     G_pos++;
     if (!out_logits) { Cu::sync(); return; }
     CUdeviceptr model_norm = G_norms + (uint64_t)NORM_F * 4 * N_LAYER;
     Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
-    G_logits_seq++;
     Cu::launch(F_copyf, 48, 1, 256, G_logits_hd, G_logits, VOCAB); // 合并写映射 pinned + 尾字自旋 (无同步 d2h)
-    Cu::launch(F_flag, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_logits_seq);
-    while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_logits_seq) _mm_pause();
+    Cu::launch(F_flag_dev, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_dyn + 8, 99);
+    while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
     memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
 }
 
