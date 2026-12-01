@@ -56,7 +56,8 @@ CUdeviceptr G_po = 0, G_pml = 0; // 注意力 split 的分段输出 [16][64][512
 CUfunction F_attn_mrg;
 // ---- prefill chunk (批量 T<=256) ----
 const int PF_T = 1024, PF_TB = 16; // chunk 大小 (与 npu.h/kernels_glm_npu.cpp 的 PF_T 一致) / topk 子批 query 数
-CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qpack_pf, F_f16w_bh, F_q4k_bh, F_attn_pf, F_f32w_pf, F_quant8_pf;
+CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qpack_pf, F_f16w_bh, F_q4k_bh, F_attn_pf, F_attn_mma, F_f32w_pf, F_quant8_pf;
+int G_attn_mma = 1; // prefill attn 核走 mma 版 (GLM_ATTN_MMA=0 回退标量版对拍)
 CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf;
 CUdeviceptr P_x[2] = {}, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_qph = 0, P_oph = 0, P_att = 0, P_aout = 0; // [2]: 跨 chunk 流水两个 chunk 各一份 (残差跨层存活)
 CUdeviceptr P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_ynpu = 0, P_gate = 0;
@@ -521,7 +522,7 @@ void pf_front(PfCtx& c, int L) { // 一层的 GPU 段 (attn 链 + 残差; moe �
         Cu::launch3(F_qpack_pf, (unsigned)T, N_HEAD, 1, 128, P_q, P_qph, P_qc, T); // q nope -> [h][T][192] half, rope 透传进 QC
         Cu::launch3(F_f16w_bh, gT, KV_LORA / 64, N_HEAD, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, 192, KV_LORA, P_qph, T, P_qc, (uint64_t)KV_LORA * 192, (uint64_t)T * 192, (uint64_t)KV_DIM, (uint64_t)N_HEAD * KV_DIM); // q_latent: 64 头批量 mma, 直写 QC 交错布局
         ppg(0, tp3);
-        Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, ppos, SCALE, P_sel[c.bi], P_oph, T);
+        Cu::launch(G_attn_mma ? F_attn_mma : F_attn_pf, G_attn_mma ? 4 : N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, ppos, SCALE, P_sel[c.bi], P_oph, T);
         ppg(1, tp3);
         Cu::launch3(F_q4k_bh, gT, 256 / 64, N_HEAD, 128, base + OFF_KVB + 192 * RB_KVL, RB_KVL, KV_LORA, 256, P_oph, T, P_att, (uint64_t)KVB_N / N_HEAD * RB_KVL, (uint64_t)T * KV_LORA, (uint64_t)256, (uint64_t)16384); // uv: 64 头批量 mma, 直写 ATT half
         ppg(2, tp3);
@@ -737,6 +738,7 @@ void glm_init(const char* dir, int gpu) {
     F_f16w_bh = Cu::func("k_gemm_f16w_bh");
     F_q4k_bh = Cu::func("k_gemm_q4k_bh");
     F_attn_pf = Cu::func("k_attn_pf");
+    F_attn_mma = Cu::func("k_attn_pf_mma");
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_quant8_pf = Cu::func("k_quant8_pf");
     F_resgu_pf = Cu::func("k_res_gu_pf");
@@ -907,6 +909,7 @@ void glm_init(const char* dir, int gpu) {
     G_rh8 = Cu::alloc(8 * FF_EXP);
     G_rhs = Cu::alloc(8 * (FF_EXP / 128) * 4);
     G_prof_lv = getenv("GLM_PROF") ? atoi(getenv("GLM_PROF")) : 0;
+    G_attn_mma = getenv("GLM_ATTN_MMA") ? atoi(getenv("GLM_ATTN_MMA")) : 1;
     G_prof_on = G_prof_lv > 0;
     const char* nv = getenv("GLM_NPU");
     if (!nv || atoi(nv) != 0) {
