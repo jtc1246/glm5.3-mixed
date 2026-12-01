@@ -1420,21 +1420,21 @@ __aicore__ inline void pf_gemm8(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<
     LocalTensor<int32_t> co = ub[104448].ReinterpretCast<int32_t>(); // [16 ni][16m][16n] (单 mi 一次 drain)
     LocalTensor<float> acc = ub[UB_ACC].ReinterpretCast<float>(); // fractal 布局 [mi][ni][16t][16n] (写出时 MTE3 转行布局)
     LocalTensor<float> sfv = ub[UB_SFV].ReinterpretCast<float>(); // s_raw f32 [256]
-    LocalTensor<float> sfv2 = ub[UB_SFV2].ReinterpretCast<float>(); // s/16 [256]
-    LocalTensor<float> sxbb = ub[UB_TMPV].ReinterpretCast<float>(); // Brcb 输出 [16t][8]
-    LocalTensor<float> sxb = ub[UB_CPV].ReinterpretCast<float>(); // [16t][16] sx 行广播
+    LocalTensor<float> sxb4 = ub[UB_XAUX].ReinterpretCast<float>(); // [M1*16][16] 全部 mi 的 sx 行广播 (xaux 区在 Gather 后空闲, 借用)
+    LocalTensor<float> sxbb = ub[UB_XAUX + 4096].ReinterpretCast<float>(); // Brcb 中间 [M1*16][8]
     LocalTensor<float> cof = ub[104448].ReinterpretCast<float>(); // co 区 f32 视图 (原地 Cast)
-    LocalTensor<float> sfv2x4 = ub[UB_SFX4].ReinterpretCast<float>(); // [NI][4][16] s/16 复制 4 份 (满 rep 的 src1)
+    LocalTensor<float> sfv2x4 = ub[UB_SFX4].ReinterpretCast<float>(); // [NI][4][16] s_raw 复制 4 份 (满 rep 的 src1; /16 已并入 sx)
     LocalTensor<float> xaT = ub[UB_XAT].ReinterpretCast<float>(); // [KS][64] sx 转置 (vgather)
     LocalTensor<uint32_t> gix = ub[UB_GIX].ReinterpretCast<uint32_t>();
     LocalTensor<uint16_t> mk = ub[UB_MK].ReinterpretCast<uint16_t>();
     int KS = k / 128, SP = KS / 2, M1 = (mc + 15) / 16;
     AscendC::Gather(xaT, axs_sx, gix, 0u, (uint32_t)(KS * 64)); // sx [t][KS] -> [KS][64] 转置 (每调用一次, 尾部垃圾无害)
     AscendC::PipeBarrier<PIPE_V>();
+    AscendC::Muls(xaT, xaT, 1.0f / 16.0f, KS * 64); // s/16 的 /16 并入 sx (2 的幂缩放与舍入可交换, 结果逐位不变), 省掉每 g 的 Muls
+    AscendC::PipeBarrier<PIPE_V>();
     AscendC::SetVectorMask<half>(FULL, FULL);
     AscendC::BinaryRepeatParams bmk(1, 1, 0, 8, 8, 0);
     AscendC::UnaryRepeatParams cp8(1, 1, 8, 4);
-    AscendC::UnaryRepeatParams cpa(1, 1, 8, 8);
     for (int i = 0; i < 2; i++) {
         AscendC::SetFlag<AscendC::HardEvent::V_MTE2>(ev.eqf[i]);
         AscendC::SetFlag<AscendC::HardEvent::MTE1_MTE3>(ev.eblf[i]);
@@ -1510,33 +1510,32 @@ __aicore__ inline void pf_gemm8(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<
             // ---- drain + epilogue (V): 逐 mi 取出 C, 逐 token 行缩放累加 (i8xi8 无修正项) ----
             LocalTensor<half> mh = qb[nfr * 512].ReinterpretCast<half>();
             AscendC::SetVectorMask<float>(FULL, FULL);
-            AscendC::Cast<float, half, false>(sfv, mh[gi * NI * 16], RoundMode::CAST_NONE, FULL, (uint8_t)(NI / 4), cp8); // s_raw
-            AscendC::PipeBarrier<PIPE_V>();
-            AscendC::Muls<float, false>(sfv2, sfv, 1.0f / 16.0f, FULL, (uint8_t)(NI / 4), cpa); // 两平面值均带 x16
+            AscendC::Cast<float, half, false>(sfv, mh[gi * NI * 16], RoundMode::CAST_NONE, FULL, (uint8_t)(NI / 4), cp8); // s_raw (/16 已并入 xaT)
             AscendC::PipeBarrier<PIPE_V>();
             AscendC::SetVectorMask<float>(0, 0xFFFF);
             for (int j = 0; j < 4; j++)
-                AscendC::Adds<float, false>(sfv2x4[j * 16], sfv2, 0.0f, FULL, (uint8_t)NI, AscendC::UnaryRepeatParams(1, 1, 8, 2)); // [ni][4][16] 复制
+                AscendC::Adds<float, false>(sfv2x4[j * 16], sfv, 0.0f, FULL, (uint8_t)NI, AscendC::UnaryRepeatParams(1, 1, 8, 2)); // [ni][4][16] 复制
+            AscendC::Brcb(sxbb, xaT[g * 64], (uint8_t)(M1 * 2), AscendC::BrcbRepeatParams(1, 8)); // 本 g 全部 mi: sx 列 -> [M1*16][8]
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::SetVectorMask<float>(0, 0xFF);
+            AscendC::Adds<float, false>(sxb4, sxbb, 0.0f, FULL, (uint8_t)(M1 * 16), AscendC::UnaryRepeatParams(1, 1, 2, 1)); // 复制成 [M1*16][16]
+            AscendC::Adds<float, false>(sxb4[8], sxbb, 0.0f, FULL, (uint8_t)(M1 * 16), AscendC::UnaryRepeatParams(1, 1, 2, 1));
             AscendC::SetVectorMask<float>(FULL, FULL);
             AscendC::WaitFlag<AscendC::HardEvent::M_V>(ev.ecf[p2]);
             AscendC::DataCopyEnhancedParams ep;
             ep.blockMode = AscendC::BlockMode::BLOCK_MODE_MATRIX;
-            for (int mi = 0; mi < M1; mi++) { // tile 批量 epilogue (全满 rep): 整块 Cast -> x sx (行广播) -> 累加进 fractal acc (x s/16, src1 256B 复用)
+            for (int mi = 0; mi < M1; mi++) { // tile 批量 epilogue (全满 rep): 整块 Cast -> x sx (行广播) -> x s/16 -> 累加进 fractal acc
                 AscendC::DataCopy(co, l0c[p2 * 16384 + mi * 256], AscendC::DataCopyParams((uint16_t)NI, 1, (uint16_t)(M1 - 1), 0), ep); // 本 mi 的 NI 个 fractal
                 AscendC::PipeBarrier<PIPE_V>();
                 AscendC::Cast(cof, co, RoundMode::CAST_NONE, NI * 256); // 原地 i32->f32 (同宽 elementwise)
-                AscendC::Brcb(sxbb, xaT[g * 64 + mi * 16], 2, AscendC::BrcbRepeatParams(1, 8)); // sx 列 -> [16t][8]
                 AscendC::PipeBarrier<PIPE_V>();
-                AscendC::SetVectorMask<float>(0, 0xFF);
-                AscendC::Adds<float, false>(sxb, sxbb, 0.0f, FULL, 16, AscendC::UnaryRepeatParams(1, 1, 2, 1)); // 复制成 [16t][16]
-                AscendC::Adds<float, false>(sxb[8], sxbb, 0.0f, FULL, 16, AscendC::UnaryRepeatParams(1, 1, 2, 1));
-                AscendC::SetVectorMask<float>(FULL, FULL);
+                for (int t4 = 0; t4 < 4; t4++) // x sx[t]: t4-major (rep 跨 ni, dst/src0 跨 1KB), src1 = sxb4 的 [4t][16n] 块固定 (MulAddDst 不支持 src1 步长, Mul 可以)
+                    AscendC::Mul<float, false>(cof[t4 * 64], cof[t4 * 64], sxb4[(uint32_t)mi * 256 + t4 * 64], FULL, (uint8_t)NI, AscendC::BinaryRepeatParams(1, 1, 1, 32, 32, 0));
                 AscendC::PipeBarrier<PIPE_V>();
-                for (int ni = 0; ni < NI; ni++)
-                    AscendC::Mul<float, false>(cof[ni * 256], cof[ni * 256], sxb, FULL, 4, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8)); // x sx[t], 每 rep 4 行
+                for (int t4 = 0; t4 < 4; t4++) // x s: 同形状, src1 步长 8 顺扫 sfv2x4 [ni][4][16]
+                    AscendC::Mul<float, false>(cof[t4 * 64], cof[t4 * 64], sfv2x4, FULL, (uint8_t)NI, AscendC::BinaryRepeatParams(1, 1, 1, 32, 32, 8));
                 AscendC::PipeBarrier<PIPE_V>();
-                for (int ni = 0; ni < NI; ni++)
-                    AscendC::MulAddDst<float, float, false>(acc[((uint32_t)mi * NI + ni) * 256], cof[ni * 256], sfv2x4[ni * 64], FULL, 4, AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 0)); // 满 256B rep
+                AscendC::Add<float, false>(acc[(uint32_t)mi * NI * 256], acc[(uint32_t)mi * NI * 256], cof, FULL, (uint8_t)(NI * 4), AscendC::BinaryRepeatParams(1, 1, 1, 8, 8, 8)); // 累进 fractal acc, 单调用 rep 64
                 AscendC::PipeBarrier<PIPE_V>();
             }
             AscendC::SetFlag<AscendC::HardEvent::V_M>(ev.ec[p2]);
@@ -1571,13 +1570,13 @@ __aicore__ inline void pf_gemm8(PfEv& ev, LocalTensor<uint8_t>& ub, LocalTensor<
 __aicore__ inline void pf_pack16u8(LocalTensor<uint8_t>& src, int rowstride, int k, LocalTensor<uint8_t>& xq0, LocalTensor<uint8_t>& xq1,
                                    GlobalTensor<uint8_t>& gxp8, uint64_t xpb, int M1, int mi, LocalTensor<uint16_t>& ones, AscendC::TEventID* epk, AscendC::TEventID* epkf) {
     AscendC::SetVectorMask<half>(0, 0xFFFFULL); // 16 个 u16 = 32B = 一个 fractal 行块
-    AscendC::BinaryRepeatParams prm(1, 1, 0, 16, 1, 0); // dst 跨 512B, src 跨 32B, 掩码复用
+    AscendC::BinaryRepeatParams prm(1, 1, 0, 1, (uint8_t)(rowstride / 32), 0); // rep 跨 16 行: dst 跨 32B, src 跨一行 (rowstride<=8160)
     for (int kc = 0; kc < k / 128; kc++) {
         int p = kc & 1;
         LocalTensor<uint8_t> xq = p ? xq1 : xq0;
         AscendC::WaitFlag<AscendC::HardEvent::MTE3_V>(epkf[p]);
-        for (int r = 0; r < 16; r++)
-            AscendC::And<uint16_t, false>(xq[r * 32].ReinterpretCast<uint16_t>(), src[r * rowstride + kc * 128].ReinterpretCast<uint16_t>(), ones, FULL, 4, prm);
+        for (int ki = 0; ki < 4; ki++)
+            AscendC::And<uint16_t, false>(xq[ki * 512].ReinterpretCast<uint16_t>(), src[kc * 128 + ki * 32].ReinterpretCast<uint16_t>(), ones, FULL, 16, prm);
         AscendC::SetFlag<AscendC::HardEvent::V_MTE3>(epk[p]);
         AscendC::WaitFlag<AscendC::HardEvent::V_MTE3>(epk[p]);
         AscendC::DataCopy(gxp8[xpb + ((uint64_t)kc * M1 + mi) * 2048], xq, 2048);

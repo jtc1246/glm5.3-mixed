@@ -1,0 +1,39 @@
+# 固定 T 和总路由分配数, 改变激活专家数, 测量 NPU 每专家固定成本
+import ctypes
+import os
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
+lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
+lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
+T, D, NSLOT = 1024, 6144, 244
+rng = np.random.default_rng(7)
+x = rng.integers(-127, 128, (T, D), dtype=np.int8)
+aux = np.full((T, 48), 0.01, dtype=np.float32)
+wrt = np.full(T * 8 + 8, 0.1, dtype=np.float32)
+y = np.zeros((T, D), dtype=np.float32)
+
+def run(ne, repeat=3):
+    counts = np.full(ne, T * 8 // ne, dtype=np.int32)
+    counts[:T * 8 % ne] += 1
+    offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
+    etab = np.zeros((NSLOT, 2), dtype=np.int32)
+    etab[:ne, 0], etab[:ne, 1] = counts, offsets[:-1]
+    tix = np.zeros(T * 8 + 8, dtype=np.int32)
+    tix[:T * 8] = np.arange(T * 8) % T  # 每 token 恰好 8 个分配 (与真实路由约束一致, rout 反查表要求 <=8)
+    args = (0, 0, T, x.ctypes.data_as(ctypes.c_void_p), aux.ctypes.data_as(ctypes.c_void_p),
+            etab.ctypes.data_as(ctypes.c_void_p), tix.ctypes.data_as(ctypes.c_void_p),
+            wrt.ctypes.data_as(ctypes.c_void_p), y.ctypes.data_as(ctypes.c_void_p))
+    for i in range(repeat):
+        print(f'🔍 激活专家 {ne}, 每专家 {counts.min()}..{counts.max()} token, 总分配 {offsets[-1]}, 第 {i + 1} 次', file=__import__('sys').stderr, flush=True)
+        lib.glm_npu_pf_dbg(*args)
+    if os.environ.get('PF_DUMP'):
+        y.tofile(os.environ['PF_DUMP'])
+
+if os.environ.get('PF_DUMP'):
+    run(244, 1)
+else:
+    run(8, 1)
+    for ne in (244, 32, 8):
+        run(ne)
