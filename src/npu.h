@@ -122,9 +122,10 @@ struct Chip {
     aclrtStream st = nullptr;
     void* d_w = nullptr; // 权重 blob (LAYER_BYTES * 75)
     void *d_scr = nullptr, *d_yall = nullptr, *d_hall = nullptr, *d_hrep = nullptr, *d_haux = nullptr, *d_y = nullptr, *d_flag = nullptr;
-    void *d_pfx = nullptr, *d_pfxa = nullptr, *d_pfmeta = nullptr, *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr; // prefill chunk 缓冲 (hp = gu->down 交接池)
+    void *d_pfscr = nullptr, *d_pfhp = nullptr, *d_pfout = nullptr; // prefill 共享 scratch (kernel 流内串行, 单份)
+    void *d_pfx[2] = {}, *d_pfxa[2] = {}, *d_pfmeta[2] = {}, *d_pfy16[2] = {}; // 按批奇偶双份: 下一批上传/转换与在飞 kernel 重叠
     uint8_t* pf_pin = nullptr; // xpool+meta 上传 staging (pinned)
-    float* pfy_pin = nullptr; // [PF_T][6144] y 回收 (pinned)
+    uint16_t* pfy_pin = nullptr; // [PF_T][6144] y 回收 (pinned, f16)
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
     float* y_pin = nullptr; // [D_] partial 回收 (pinned)
     int32_t* f_pin = nullptr; // doorbell 轮询读缓冲 (pinned, 512B)
@@ -206,14 +207,17 @@ void init(const char* dir) {
         al(&ch.d_haux, (uint64_t)(FFE_ / 128) * 8 * 3 * 4);
         al(&ch.d_y, D_ * 4);
         al(&ch.d_flag, 4096);
-        al(&ch.d_pfx, (uint64_t)PF_T * D_); // u8 池
-        al(&ch.d_pfxa, PF_AUX_B);
-        al(&ch.d_pfmeta, PF_META_B);
+        for (int b = 0; b < 2; b++) {
+            al(&ch.d_pfx[b], (uint64_t)PF_T * D_); // u8 池
+            al(&ch.d_pfxa[b], PF_AUX_B);
+            al(&ch.d_pfmeta[b], PF_META_B);
+            al(&ch.d_pfy16[b], (uint64_t)PF_T * D_ * 2);
+        }
         al(&ch.d_pfscr, 8 * PF_SCR);
         al(&ch.d_pfhp, 8 << 20);
         al(&ch.d_pfout, (uint64_t)PF_T * D_ * 4);
         ck(aclrtMallocHost((void**)&ch.pf_pin, (uint64_t)PF_T * D_ + PF_AUX_B + PF_META_B), "MallocHost pf");
-        ck(aclrtMallocHost((void**)&ch.pfy_pin, (uint64_t)PF_T * D_ * 4), "MallocHost pfy");
+        ck(aclrtMallocHost((void**)&ch.pfy_pin, (uint64_t)PF_T * D_ * 2), "MallocHost pfy");
         ck(aclrtMallocHost((void**)&ch.pin, UP_TOTAL), "MallocHost pin");
         ck(aclrtMallocHost((void**)&ch.y_pin, D_ * 4), "MallocHost y");
         ck(aclrtMallocHost((void**)&ch.f_pin, 512), "MallocHost flag");
@@ -252,24 +256,24 @@ void upload_ring(int c, int m, const int* slots, const float* wv, const uint8_t*
 }
 
 // ---- prefill chunk: 上传本层 x(u8 [T][6144]) + aux([T][3][48] f32) + meta([etab 244x2 i32][tix][wrt]), 入队 k_pf_moe + k_pf_red ----
-void pf_upload(int c, const uint8_t* xu8, const float* aux, int T, const uint8_t* meta) {
+void pf_upload(int c, int par, const uint8_t* xu8, const float* aux, int T, const uint8_t* meta) { // par = 批奇偶 (gen&1)
     Chip& ch = G_chips[c];
     memcpy(ch.pf_pin, xu8, (uint64_t)T * D_);
     memcpy(ch.pf_pin + (uint64_t)PF_T * D_, aux, (uint64_t)T * 48 * 4);
     memcpy(ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, meta, PF_META_B);
-    ck(aclrtMemcpy(ch.d_pfx, (uint64_t)T * D_, ch.pf_pin, (uint64_t)T * D_, ACL_MEMCPY_HOST_TO_DEVICE), "pf x");
-    ck(aclrtMemcpy(ch.d_pfxa, (uint64_t)T * 48 * 4, ch.pf_pin + (uint64_t)PF_T * D_, (uint64_t)T * 48 * 4, ACL_MEMCPY_HOST_TO_DEVICE), "pf aux");
-    ck(aclrtMemcpy(ch.d_pfmeta, PF_META_B, ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, PF_META_B, ACL_MEMCPY_HOST_TO_DEVICE), "pf meta");
+    ck(aclrtMemcpy(ch.d_pfx[par], (uint64_t)T * D_, ch.pf_pin, (uint64_t)T * D_, ACL_MEMCPY_HOST_TO_DEVICE), "pf x");
+    ck(aclrtMemcpy(ch.d_pfxa[par], (uint64_t)T * 48 * 4, ch.pf_pin + (uint64_t)PF_T * D_, (uint64_t)T * 48 * 4, ACL_MEMCPY_HOST_TO_DEVICE), "pf aux");
+    ck(aclrtMemcpy(ch.d_pfmeta[par], PF_META_B, ch.pf_pin + (uint64_t)PF_T * D_ + PF_AUX_B, PF_META_B, ACL_MEMCPY_HOST_TO_DEVICE), "pf meta");
 }
 
-void pf_run_layer(int c, int m, int T, int32_t done_seq) { // 入队本层 chunk FFN (gu + down 两段, 流内串行即交接同步), done 走 doorbell 槽
+void pf_run_layer(int c, int m, int T, int par, int32_t done_seq) { // 入队本层 chunk FFN (gu + down 两段, 流内串行即交接同步), done 走 doorbell 槽
     Chip& ch = G_chips[c];
-    char* meta = (char*)ch.d_pfmeta;
+    char* meta = (char*)ch.d_pfmeta[par];
     char* tix = meta + 244 * 2 * 4;
     char* wrt = tix + (PF_T * 8 + 8) * 4;
     char* hoff = wrt + (PF_T * 8 + 8) * 4;
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, meta, hoff, tix, wrt, ch.d_pfx, ch.d_pfxa, ch.d_pfscr, ch.d_pfhp, m, T, ch.d_flag, 0, 0), "pf_gu");
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, meta, hoff, tix, ch.d_pfhp, ch.d_pfout, m, T, ch.d_flag, 0, done_seq), "pf_down");
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, meta, hoff, tix, wrt, ch.d_pfx[par], ch.d_pfxa[par], ch.d_pfscr, ch.d_pfhp, m, T, ch.d_flag, 0, 0), "pf_gu");
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, meta, hoff, tix, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[par], m, T, ch.d_flag, 0, done_seq), "pf_down");
 }
 
 bool poll_done(int c, int32_t seq) { // 8 个 block 槽全部 >= seq
@@ -313,51 +317,59 @@ void worker_main(int c) {
 }
 
 // ---- prefill chunk worker (每芯一个常驻线程): 发布一层 -> 上传 x+meta, 入队 k_pf_moe+k_pf_red, 轮询, 收 y 到 pfy_pin ----
-std::atomic<uint64_t> G_pfl_gen{0};
-std::atomic<int> G_pfl_done{0};
-int G_pfl_layer = 0, G_pfl_T = 0;
-const uint8_t* G_pfl_x = nullptr;
-const float* G_pfl_aux = nullptr;
-const uint8_t* G_pfl_meta = nullptr;
+struct PfPub { int layer, T; const uint8_t* x; const float* aux; const uint8_t* meta; };
+PfPub G_pfl_slot[2]; // 按 gen 奇偶的发布参数槽 (host 最多领先在飞批 1 个, 槽复用间隔 >= 2 批)
+std::atomic<uint64_t> G_pfl_gen{0}; // 已发布批数 (单调)
+std::atomic<uint64_t> G_pfl_done{0}; // 已完成 (批 x 芯) 累计数 (单调)
 
 double G_pf_t[8][4] = {}; // 每芯相位累计秒: 0 upload 1 launch 2 poll 3 y d2h (GLM_PROF 用)
 int G_pf_tn = 0;
 double pf_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
-void pf_worker(int c) {
+void pf_worker(int c) { // 新批优先: 一发布立即上传+排队 (与在飞 kernel 重叠), 空闲时轮询收最老批的 y
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "pf ctx");
-    uint64_t seen = 0;
+    Chip& ch = G_chips[c];
+    uint64_t gen = 0;
+    struct { int32_t seq; int par, T; } pend[2];
+    int np = 0; // 在飞批数 (host 保证 <= 2)
     while (!G_stop.load(std::memory_order_relaxed)) {
-        uint64_t g = G_pfl_gen.load(std::memory_order_acquire);
-        if (g == seen) { std::this_thread::yield(); continue; }
-        seen = g;
-        Chip& ch = G_chips[c];
-        double t0 = pf_now();
-        pf_upload(c, G_pfl_x, G_pfl_aux, G_pfl_T, G_pfl_meta);
-        double t1 = pf_now();
-        ch.seq++;
-        pf_run_layer(c, G_pfl_layer, G_pfl_T, ch.seq);
+        if (np < 2 && G_pfl_gen.load(std::memory_order_acquire) > gen) {
+            gen++;
+            const PfPub& pb = G_pfl_slot[gen & 1];
+            double t0 = pf_now();
+            pf_upload(c, (int)(gen & 1), pb.x, pb.aux, pb.T, pb.meta);
+            double t1 = pf_now();
+            ch.seq++;
+            pf_run_layer(c, pb.layer, pb.T, (int)(gen & 1), ch.seq);
+            G_pf_t[c][0] += t1 - t0;
+            G_pf_t[c][1] += pf_now() - t1;
+            if (c == 0) G_pf_tn++;
+            pend[np].seq = ch.seq;
+            pend[np].par = (int)(gen & 1);
+            pend[np++].T = pb.T;
+            continue;
+        }
+        if (np == 0) { std::this_thread::yield(); continue; }
         double t2 = pf_now();
-        while (!poll_done(c, ch.seq)) {}
+        bool ok = poll_done(c, pend[0].seq);
+        G_pf_t[c][2] += pf_now() - t2;
+        if (!ok) continue;
         double t3 = pf_now();
-        ck(aclrtMemcpy(ch.pfy_pin, (uint64_t)G_pfl_T * D_ * 4, ch.d_pfout, (uint64_t)G_pfl_T * D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf y d2h");
-        double t4 = pf_now();
-        G_pf_t[c][0] += t1 - t0; G_pf_t[c][1] += t2 - t1; G_pf_t[c][2] += t3 - t2; G_pf_t[c][3] += t4 - t3;
-        if (c == 0) G_pf_tn++;
+        ck(aclrtMemcpy(ch.pfy_pin, (uint64_t)pend[0].T * D_ * 2, ch.d_pfy16[pend[0].par], (uint64_t)pend[0].T * D_ * 2, ACL_MEMCPY_DEVICE_TO_HOST), "pf y d2h");
+        G_pf_t[c][3] += pf_now() - t3;
         G_pfl_done.fetch_add(1, std::memory_order_release);
+        pend[0] = pend[1];
+        np--;
     }
 }
 
-void pf_publish(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t* meta) { // 发布一层给 8 芯 (不等); 调用方保证 join 之前 host 缓冲不被改写
-    G_pfl_layer = m;
-    G_pfl_T = T;
-    G_pfl_x = xu8;
-    G_pfl_aux = aux;
-    G_pfl_meta = meta;
-    G_pfl_done.store(0, std::memory_order_relaxed);
-    G_pfl_gen.fetch_add(1, std::memory_order_release);
+void pf_publish(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t* meta) { // 发布一批 (不等); walk 保证最多领先在飞批 1 个, host 缓冲 join 前不改写
+    uint64_t g = G_pfl_gen.load(std::memory_order_relaxed) + 1;
+    G_pfl_slot[g & 1] = {m, T, xu8, aux, meta};
+    G_pfl_gen.store(g, std::memory_order_release);
 }
-void pf_join() { while (G_pfl_done.load(std::memory_order_acquire) < NCHIP) {} } // 等 8 芯本批完成 (含 y 回读)
+uint64_t pf_published() { return G_pfl_gen.load(std::memory_order_relaxed); }
+void pf_join_upto(uint64_t k) { while (G_pfl_done.load(std::memory_order_acquire) < (uint64_t)NCHIP * k) {} } // 等前 k 批全部完成 (含 y 回读)
 
 void start_workers() { for (int c = 0; c < NCHIP; c++) { G_workers.emplace_back(worker_main, c); G_workers.back().detach(); G_workers.emplace_back(pf_worker, c); G_workers.back().detach(); } } // detach: 进程退出时不触发 joinable terminate
 void start_token(int moe_cnt) {

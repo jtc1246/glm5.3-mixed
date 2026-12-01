@@ -1805,7 +1805,7 @@ extern "C" __global__ __aicore__ void k_pf_gu(GM_ADDR w, GM_ADDR etab, GM_ADDR h
 }
 
 // down 行切: 每核处理本层全部专家在本核 768 行 (6144 列中 [core*768, +768)) 的 down, y 单缓冲列不相交 (确定性)
-extern "C" __global__ __aicore__ void k_pf_down(GM_ADDR w, GM_ADDR etab, GM_ADDR hofft, GM_ADDR tix, GM_ADDR hp, GM_ADDR y, int32_t layer, int32_t T, GM_ADDR flags, int32_t gate_seq, int32_t done_seq)
+extern "C" __global__ __aicore__ void k_pf_down(GM_ADDR w, GM_ADDR etab, GM_ADDR hofft, GM_ADDR tix, GM_ADDR hp, GM_ADDR y, GM_ADDR y16, int32_t layer, int32_t T, GM_ADDR flags, int32_t gate_seq, int32_t done_seq)
 {
     AscendC::TPipe pipe;
     AscendC::TBuf<AscendC::TPosition::VECCALC> ub_buf;
@@ -1895,6 +1895,26 @@ extern "C" __global__ __aicore__ void k_pf_down(GM_ADDR w, GM_ADDR etab, GM_ADDR
             AscendC::PipeBarrier<PIPE_ALL>();
             pf_gemm8(ev, ub, l1, l0a, l0b, l0c, gw, wb_, ghp, hoff, gy, (uint64_t)core * 768, hsx, 2, mc, 768, 256, 1, tixl);
             hoff += pf_chunk_bytes(mc);
+        }
+    }
+    AscendC::PipeBarrier<PIPE_ALL>();
+    { // 本核列条带 f32 -> f16 (y16), 回传减半; 条带只有本核写, 无需跨核同步; clamp 防极端幅值溢出成 inf
+        GlobalTensor<half> gy16;
+        gy16.SetGlobalBuffer((__gm__ half*)y16, (uint64_t)PF_T * 6144);
+        LocalTensor<float> yf = ub.ReinterpretCast<float>(); // [16][768] f32 48KB
+        LocalTensor<half> yhv = ub[49152].ReinterpretCast<half>(); // [16][768] f16 24KB
+        for (int t0 = 0; t0 < T; t0 += 16) {
+            int rows = T - t0 < 16 ? T - t0 : 16;
+            AscendC::DataCopy(yf, gy[(uint64_t)t0 * 6144 + core * 768], AscendC::DataCopyParams((uint16_t)rows, 96, 672, 0)); // 行距 6144 f32
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::Mins(yf, yf, 65504.0f, rows * 768);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Maxs(yf, yf, -65504.0f, rows * 768);
+            AscendC::PipeBarrier<PIPE_V>();
+            AscendC::Cast(yhv, yf, RoundMode::CAST_NONE, rows * 768);
+            AscendC::PipeBarrier<PIPE_ALL>();
+            AscendC::DataCopy(gy16[(uint64_t)t0 * 6144 + core * 768], yhv, AscendC::DataCopyParams((uint16_t)rows, 48, 0, 336)); // 行距 6144 f16
+            AscendC::PipeBarrier<PIPE_ALL>();
         }
     }
     AscendC::PipeBarrier<PIPE_ALL>();

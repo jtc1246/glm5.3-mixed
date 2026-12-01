@@ -625,9 +625,9 @@ void pf_dispatch(PfCtx& c, int L) { // 发布本层 NPU 批 (不等); host 缓�
     Npu::pf_publish(L - N_DENSE, c.T, P_xu8_h[c.bi], P_xaux_h[c.bi], P_meta_h[c.bi]);
 }
 
-void pf_join_wait() { // 等 NPU 在飞批 (y 已回读进各芯 pfy_pin)
+void pf_join_upto(uint64_t k) { // 等前 k 批 NPU 完成 (y 已回读进各芯 pfy_pin)
     double tp = G_prof_lv ? now_s() : 0;
-    Npu::pf_join();
+    Npu::pf_join_upto(k);
     if (G_prof_lv) ppc(3, tp);
 }
 
@@ -638,9 +638,9 @@ void pf_reduce_add(PfCtx& c) { // 8 芯 partial AVX 归约 + ynpu 加回残差; 
     int per = c.T * D / NTH;
     float* yh = P_ynpu_h[c.bi];
     for (int th = 0; th < NTH; th++) ths.emplace_back([&, th] {
-        for (int i = th * per; i < (th + 1) * per; i += 8) {
-            __m256 acc = _mm256_loadu_ps(Npu::G_chips[0].pfy_pin + i);
-            for (int cc = 1; cc < Npu::NCHIP; cc++) acc = _mm256_add_ps(acc, _mm256_loadu_ps(Npu::G_chips[cc].pfy_pin + i));
+        for (int i = th * per; i < (th + 1) * per; i += 8) { // f16 回传: F16C 展宽后求和
+            __m256 acc = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(Npu::G_chips[0].pfy_pin + i)));
+            for (int cc = 1; cc < Npu::NCHIP; cc++) acc = _mm256_add_ps(acc, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i*)(Npu::G_chips[cc].pfy_pin + i))));
             _mm256_storeu_ps(yh + i, acc);
         }
     });
@@ -661,21 +661,21 @@ void prefill_pair(const int* t1, int T1, const int* t2, int T2) {
     for (int L = 0; L < N_LAYER; L++)
         for (int k = 0; k < (T2 ? 2 : 1); k++) {
             PfCtx& c = cs[k];
-            if (fly == &c) { pf_join_wait(); pf_reduce_add(c); fly = nullptr; }
+            if (fly == &c) { pf_join_upto(Npu::pf_published()); pf_reduce_add(c); fly = nullptr; }
             pf_front(c, L);
             if (L < N_DENSE) continue;
             if (fly) {
                 PfCtx& o = *fly;
-                pf_join_wait();
-                pf_dispatch(c, L);
+                pf_dispatch(c, L); // 先发布: worker 立即上传+排队新批 (与在飞 kernel 重叠)
                 fly = &c;
-                pf_reduce_add(o); // 归约与刚发布的新批并行
+                pf_join_upto(Npu::pf_published() - 1); // 等旧批 (o)
+                pf_reduce_add(o); // 归约与新批并行
             } else {
                 pf_dispatch(c, L);
                 fly = &c;
             }
         }
-    if (fly) { pf_join_wait(); pf_reduce_add(*fly); }
+    if (fly) { pf_join_upto(Npu::pf_published()); pf_reduce_add(*fly); }
     Cu::sync();
     G_pos += T1 + T2;
 }
@@ -1156,24 +1156,24 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const floa
             cur += (uint32_t)((mc + 15) / 16) * 4096 + 512;
         }
     }
-    Npu::pf_upload(chip, xu8, aux, T, meta.data());
+    Npu::pf_upload(chip, 0, xu8, aux, T, meta.data());
     ch.seq++;
     if (getenv("GLM_PF_TIME")) { // gu/down 分段计时 (dbg 专用)
-        char* mp = (char*)ch.d_pfmeta;
+        char* mp = (char*)ch.d_pfmeta[0];
         char* tixp = mp + 244 * 2 * 4;
         char* wrtp = tixp + (Npu::PF_T * 8 + 8) * 4;
         char* hoffp = wrtp + (Npu::PF_T * 8 + 8) * 4;
         double t0 = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, mp, hoffp, tixp, wrtp, ch.d_pfx, ch.d_pfxa, ch.d_pfscr, ch.d_pfhp, moe_idx, T, ch.d_flag, 0, 0), "pf_gu");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, mp, hoffp, tixp, wrtp, ch.d_pfx[0], ch.d_pfxa[0], ch.d_pfscr, ch.d_pfhp, moe_idx, T, ch.d_flag, 0, 0), "pf_gu");
         Npu::ck(aclrtSynchronizeStream(ch.st), "gu sync");
         double t1 = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, mp, hoffp, tixp, ch.d_pfhp, ch.d_pfout, moe_idx, T, ch.d_flag, 0, ch.seq), "pf_down");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, mp, hoffp, tixp, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[0], moe_idx, T, ch.d_flag, 0, ch.seq), "pf_down");
         Npu::ck(aclrtSynchronizeStream(ch.st), "down sync");
         fprintf(stderr, "ℹ️ pf 分段: gu %.2fms, down %.2fms\n", (t1 - t0) * 1e3, (now_s() - t1) * 1e3);
         Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");
         return;
     }
-    Npu::pf_run_layer(chip, moe_idx, T, ch.seq);
+    Npu::pf_run_layer(chip, moe_idx, T, 0, ch.seq);
     Npu::ck(aclrtSynchronizeStream(ch.st), "pf dbg sync");
     Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");
 }
