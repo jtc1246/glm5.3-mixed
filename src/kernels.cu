@@ -816,6 +816,75 @@ template <bool F16W, bool YH> __device__ __forceinline__ void gemm_body(const ui
             }
         }
 }
+// indexer 打分 mma 版: S[key][col] = K(fp8->f16) x Q^T (tensor core f32 累加), 片上 relu(x128^-0.5)·w[头] 按 32 头归约
+// block 128 线程 = 4 warp x 16-key slab, 一次迭代 64 key (grid-stride); NCOL = 32 (decode 单 query) / 64 (prefill 2 query 一组)
+// qh [nq][32][128] f16 连续, w32 [nq][32] f32, out 每 query 一段 (ostride f32); nq <= NCOL/32
+template <int NCOL> __device__ __forceinline__ void idx_score_mma_body(const uint8_t* kc, const __half* qh, const float* w32, int n_tok, float* out, uint64_t ostride, int nq) {
+    constexpr int KS = 128, SS = KS + 8; // smem 行跨度 +8 halves 防 bank 冲突 (272B, 16B 对齐)
+    __shared__ __align__(16) __half sq[NCOL][SS], sk[64][SS];
+    __shared__ float sw[NCOL];
+    int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
+    for (int i = tid; i < NCOL * (KS / 8); i += 128) { // q 拷入 + 组尾空位清零 (脏 f16 可能是 NaN, x0 也是 NaN)
+        int r = i / (KS / 8), e = i % (KS / 8);
+        *(uint4*)&sq[r][e * 8] = r < nq * 32 ? ((const uint4*)(qh + (size_t)r * KS))[e] : make_uint4(0, 0, 0, 0);
+    }
+    for (int i = tid; i < NCOL; i += 128) sw[i] = i < nq * 32 ? w32[i] : 0.0f;
+    float sc = 0.08838834764831845f; // 128^-0.5
+    for (int t0 = blockIdx.x * 64; t0 < n_tok; t0 += gridDim.x * 64) {
+        __syncthreads();
+        { // 64 行 fp8 -> f16 入 smem, 每线程半行 (64B = 16 u32 -> 64 half)
+            int r = tid >> 1, hf = tid & 1;
+            __half2* dst = (__half2*)&sk[r][hf * 64];
+            if (t0 + r < n_tok) {
+                const uint32_t* src = (const uint32_t*)(kc + (uint64_t)(t0 + r) * KS + hf * 64);
+#pragma unroll
+                for (int j = 0; j < 16; j++) {
+                    uint32_t kb = src[j];
+                    __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(kb & 0xFFFF), __NV_E4M3);
+                    __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(kb >> 16), __NV_E4M3);
+                    dst[j * 2] = *(__half2*)&lo;
+                    dst[j * 2 + 1] = *(__half2*)&hi;
+                }
+            } else {
+#pragma unroll
+                for (int j = 0; j < 8; j++) ((uint4*)dst)[j] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+        float c[NCOL / 8][4] = {};
+#pragma unroll
+        for (int ks = 0; ks < KS; ks += 16) {
+            uint32_t a[4];
+            ldm4(a, &sk[wp * 16 + (lane & 15)][ks + (lane >> 4) * 8]);
+#pragma unroll
+            for (int nj = 0; nj < NCOL / 16; nj++) {
+                uint32_t b[4];
+                ldm4(b, &sq[nj * 16 + (lane & 7) + ((lane >> 4) & 1) * 8][ks + ((lane >> 3) & 1) * 8]);
+                mma16816(c[nj * 2][0], c[nj * 2][1], c[nj * 2][2], c[nj * 2][3], a[0], a[1], a[2], a[3], b[0], b[1]);
+                mma16816(c[nj * 2 + 1][0], c[nj * 2 + 1][1], c[nj * 2 + 1][2], c[nj * 2 + 1][3], a[0], a[1], a[2], a[3], b[2], b[3]);
+            }
+        }
+        for (int q = 0; q < nq; q++) { // 每 query 32 列 (4 ntile): relu·scale·w 后行求和, quad shfl 聚合
+            float s0 = 0, s1 = 0; // 本线程 row (lane>>2) 与 +8 的部分和
+#pragma unroll
+            for (int j = 0; j < 4; j++) {
+                int nj = q * 4 + j, cb = nj * 8 + (lane & 3) * 2;
+                s0 += fmaxf(c[nj][0] * sc, 0.0f) * sw[cb] + fmaxf(c[nj][1] * sc, 0.0f) * sw[cb + 1];
+                s1 += fmaxf(c[nj][2] * sc, 0.0f) * sw[cb] + fmaxf(c[nj][3] * sc, 0.0f) * sw[cb + 1];
+            }
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
+            s0 += __shfl_xor_sync(0xffffffffu, s0, 2);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
+            s1 += __shfl_xor_sync(0xffffffffu, s1, 2);
+            if ((lane & 3) == 0) {
+                int r = t0 + wp * 16 + (lane >> 2);
+                if (r < n_tok) out[q * ostride + r] = s0;
+                if (r + 8 < n_tok) out[q * ostride + r + 8] = s1;
+            }
+        }
+    }
+}
+
 extern "C" {
 
 __global__ void __launch_bounds__(128) k_gemm_q4k(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, float* y) { gemm_body<false, false>(W, rb, k, n, x, T, y, (uint64_t)n); }
@@ -1112,49 +1181,20 @@ __global__ void __launch_bounds__(128) k_idx_post(const float* kraw, const float
     } else if (tid >= 64) qo[tid] = __float2half(qr[tid]);
 }
 
-// indexer 打分 body: out[t] = Σ_h w[h] * relu(q_h·k_t * 128^-0.5); 4 warp/block 各处理一个 token (lane=头, fp16 内积), 固定 grid + stride
-// k 行经 shfl 广播 (无 smem 往返), q smem 行跨度 +1 消 bank 冲突, 4 累加器破依赖链
-__device__ __forceinline__ void idx_score_body(const uint8_t* kc, const __half* qh, const float* w32, int n_tok, float* out) {
-    __shared__ __half2 q2[IDX_NH][IDX_HD / 2 + 1];
-    __shared__ float sw[IDX_NH];
-    int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5;
-    for (int i = tid; i < IDX_NH * IDX_HD / 2; i += 128) q2[i >> 6][i & 63] = ((const __half2*)qh)[i];
-    if (tid < IDX_NH) sw[tid] = w32[tid];
-    __syncthreads();
-    const __half2* qhh = q2[lane]; // lane = 头
-    float swl = sw[lane];
-    for (int t = blockIdx.x * 4 + wp; t < n_tok; t += gridDim.x * 4) {
-        uint32_t kb = ((const uint32_t*)(kc + (uint64_t)t * IDX_HD))[lane]; // 每 lane 4B = 4 个 fp8 (维 4*lane..+4)
-        __half2_raw lo = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(kb & 0xFFFF), __NV_E4M3);
-        __half2_raw hi = __nv_cvt_fp8x2_to_halfraw2((__nv_fp8x2_storage_t)(kb >> 16), __NV_E4M3);
-        __half2 ka = *(__half2*)&lo, kh = *(__half2*)&hi;
-        __half2 a0 = __float2half2_rn(0.0f), a1 = a0, a2 = a0, a3 = a0;
-#pragma unroll
-        for (int j = 0; j < IDX_HD / 2; j += 4) { // 值 j 在 lane j>>1 的 (j&1 ? kh : ka)
-            a0 = __hfma2(qhh[j], __shfl_sync(0xffffffffu, ka, j >> 1), a0);
-            a1 = __hfma2(qhh[j + 1], __shfl_sync(0xffffffffu, kh, j >> 1), a1);
-            a2 = __hfma2(qhh[j + 2], __shfl_sync(0xffffffffu, ka, (j + 2) >> 1), a2);
-            a3 = __hfma2(qhh[j + 3], __shfl_sync(0xffffffffu, kh, (j + 2) >> 1), a3);
-        }
-        __half2 acc2 = __hadd2(__hadd2(a0, a1), __hadd2(a2, a3));
-        float sc = swl * fmaxf((__low2float(acc2) + __high2float(acc2)) * 0.08838834764831845f, 0.0f); // 128^-0.5
-        sc = warp_sum(sc);
-        if (lane == 0) out[t] = sc;
-    }
-}
-
 __global__ void __launch_bounds__(128) k_idx_score(const uint8_t* kc, const __half* qh, const float* w32, const int* posp, float* out) {
     int n_tok = *posp + 1;
     if (n_tok <= TOPSEL) return;
-    idx_score_body(kc, qh, w32, n_tok, out);
+    idx_score_mma_body<32>(kc, qh, w32, n_tok, out, 0, 1);
 }
 
-// 批量版: grid (g, 1, nq), 第 z 个 query (绝对号 qoff+z); 分数区按 z 分段 (scstride f32)
-__global__ void __launch_bounds__(128) k_idx_score_pf(const uint8_t* kc, const __half* QH, const float* W32, const int* pospf, int qoff, float* SC, uint64_t scstride) {
-    int q = qoff + blockIdx.z;
-    int n_tok = pospf[q] + 1;
+// 批量版: grid (g, 1, ceil(nq/2)), 每 block 处理 2 个 query (64 列); 分数区按子批内序号分段 (scstride f32)
+__global__ void __launch_bounds__(128) k_idx_score_pf(const uint8_t* kc, const __half* QH, const float* W32, const int* pospf, int qoff, int nq, float* SC, uint64_t scstride) {
+    int q0 = blockIdx.z * 2;
+    int nqb = nq - q0 < 2 ? nq - q0 : 2;
+    int q = qoff + q0;
+    int n_tok = pospf[q + nqb - 1] + 1; // 组内最大 n_tok (pos 递增); 组内更早 query 的多余分数无害 (topk 只读自己的 n_tok 范围)
     if (n_tok <= TOPSEL) return;
-    idx_score_body(kc, QH + (uint64_t)q * IDX_NH * IDX_HD, W32 + (uint64_t)q * IDX_NH, n_tok, SC + blockIdx.z * scstride);
+    idx_score_mma_body<64>(kc, QH + (uint64_t)q * IDX_NH * IDX_HD, W32 + (uint64_t)q * IDX_NH, n_tok, SC + (uint64_t)q0 * scstride, scstride, nqb);
 }
 
 // ---- top-2048 精确 radix select (3 轮 11/11/10 bit + 有序压缩, 全确定性; n_tok<=2048 整链早退) ----

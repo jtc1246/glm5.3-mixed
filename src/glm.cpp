@@ -498,7 +498,7 @@ void prefill_chunk(const int* toks, int T) {
                     unsigned nq = (unsigned)(T - qb < PF_TB ? T - qb : PF_TB);
                     if (p0 + qb + (int)nq <= TOPSEL) continue; // 整个子批都在全注意力范围
                     uint64_t scs = (uint64_t)G_ctx;
-                    Cu::launch3(F_iscore_pf, 256, 1, nq, 128, kc, P_iqh, P_iw32, P_pos, qb, P_sc, scs);
+                    Cu::launch3(F_iscore_pf, 256, 1, (nq + 1) / 2, 128, kc, P_iqh, P_iw32, P_pos, qb, (int)nq, P_sc, scs);
                     Cu::launch3(F_tkz_pf, 1, 1, nq, 256, P_hist, P_st, P_pos, qb);
                     for (int r = 0; r < 3; r++) {
                         int roff = r * 2048, nbins = r == 2 ? 1024 : 2048, shift = r == 2 ? 10 : 11;
@@ -1124,6 +1124,29 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const floa
     Npu::pf_run_layer(chip, moe_idx, T, ch.seq);
     Npu::ck(aclrtSynchronizeStream(ch.st), "pf dbg sync");
     Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");
+}
+
+// indexer 打分 kernel 单元测试接口: kc [n][128] fp8 字节, qh [nq][32][128] f16, w32 [nq][32] f32 -> out [nq][n] f32 (要求 n > 2048, nq <= 16)
+void glm_idx_dbg(int n, int nq, const uint8_t* kc, const uint16_t* qh, const float* w32, float* out) {
+    static CUdeviceptr d_kc = 0, d_q = 0, d_w = 0, d_pos = 0, d_out = 0;
+    static int cap = 0;
+    if (!d_q) {
+        d_q = Cu::alloc(16 * 32 * 128 * 2);
+        d_w = Cu::alloc(16 * 32 * 4);
+        d_pos = Cu::alloc(16 * 4);
+    }
+    if (n > cap) { // 常驻不释放 (调试接口)
+        d_kc = Cu::alloc((uint64_t)n * 128);
+        d_out = Cu::alloc((uint64_t)16 * n * 4);
+        cap = n;
+    }
+    Cu::h2d(d_kc, kc, (uint64_t)n * 128);
+    Cu::h2d(d_q, qh, (uint64_t)nq * 32 * 128 * 2);
+    Cu::h2d(d_w, w32, (uint64_t)nq * 32 * 4);
+    vector<int32_t> pos(nq, n - 1);
+    Cu::h2d(d_pos, pos.data(), nq * 4);
+    Cu::launch3(F_iscore_pf, 256, 1, (unsigned)((nq + 1) / 2), 128, d_kc, d_q, d_w, d_pos, 0, nq, d_out, (uint64_t)n);
+    Cu::d2h(out, d_out, (uint64_t)nq * n * 4);
 }
 
 void glm_npu_pf_scr(int chip, uint64_t off, uint64_t n, uint8_t* out) { // 读 prefill scratch (xp/hp/yg 分段核对用)
