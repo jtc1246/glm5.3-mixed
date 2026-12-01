@@ -764,7 +764,7 @@ __device__ __forceinline__ void dq8h_q4k(const uint8_t* row, int sb, int e8, hal
 }
 
 constexpr int GB_S = 72; // gemm smem 行跨度 (64 + 8 防 bank 冲突)
-template <bool F16W> __device__ __forceinline__ void gemm_body(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, float* y) {
+template <bool F16W, bool YH> __device__ __forceinline__ void gemm_body(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, void* y, uint64_t yrs) { // yrs: y 行距 (元素), YH: 输出 half
     __shared__ __align__(16) __half sw[64 * GB_S], sx[64 * GB_S];
     int tid = threadIdx.x, lane = tid & 31, wp = tid >> 5, wm = wp >> 1, wn = wp & 1, g = lane >> 2, t4 = lane & 3;
     int t0 = blockIdx.x * 64, n0 = blockIdx.y * 64;
@@ -809,14 +809,24 @@ template <bool F16W> __device__ __forceinline__ void gemm_body(const uint8_t* W,
 #pragma unroll
             for (int e = 0; e < 4; e++) {
                 int rr = row + (e >> 1) * 8, tt = tok + (e & 1);
-                if (rr < n && tt < T) y[(size_t)tt * n + rr] = acc[mi][ni][e];
+                if (rr < n && tt < T) {
+                    if constexpr (YH) ((__half*)y)[(size_t)tt * yrs + rr] = __float2half(acc[mi][ni][e]);
+                    else ((float*)y)[(size_t)tt * yrs + rr] = acc[mi][ni][e];
+                }
             }
         }
 }
 extern "C" {
 
-__global__ void __launch_bounds__(128) k_gemm_q4k(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, float* y) { gemm_body<false>(W, rb, k, n, x, T, y); }
-__global__ void __launch_bounds__(128) k_gemm_f16w(const __half* W, int k, int n, const __half* x, int T, float* y) { gemm_body<true>((const uint8_t*)W, 0, k, n, x, T, y); }
+__global__ void __launch_bounds__(128) k_gemm_q4k(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, float* y) { gemm_body<false, false>(W, rb, k, n, x, T, y, (uint64_t)n); }
+__global__ void __launch_bounds__(128) k_gemm_f16w(const __half* W, int k, int n, const __half* x, int T, float* y) { gemm_body<true, false>((const uint8_t*)W, 0, k, n, x, T, y, (uint64_t)n); }
+// 批量 per-head gemm (blockIdx.z = 头): W/x 按头跨步 (ws 元素/字节, xs 元素), y 按头偏移 yo + 行距 yrs 直写交错布局
+__global__ void __launch_bounds__(128) k_gemm_f16w_bh(const __half* W, int k, int n, const __half* x, int T, float* y, uint64_t ws, uint64_t xs, uint64_t yo, uint64_t yrs) {
+    gemm_body<true, false>((const uint8_t*)(W + blockIdx.z * ws), 0, k, n, x + blockIdx.z * xs, T, y + blockIdx.z * yo, yrs);
+}
+__global__ void __launch_bounds__(128) k_gemm_q4k_bh(const uint8_t* W, uint64_t rb, int k, int n, const __half* x, int T, __half* y, uint64_t ws, uint64_t xs, uint64_t yo, uint64_t yrs) {
+    gemm_body<false, true>(W + blockIdx.z * ws, rb, k, n, x + blockIdx.z * xs, T, y + blockIdx.z * yo, yrs);
+}
 
 // ---- prefill 批量小 kernel (blockIdx.y/z = token) ----
 
@@ -863,25 +873,16 @@ __global__ void __launch_bounds__(128) k_rope_kv_pf(float* Q, const float* KVA, 
     rope_kv_body(Q + (uint64_t)t * 16384, KVA + (uint64_t)t * KV_DIM, w, cq, cs, pospf[t], eps, blockIdx.x);
 }
 
-__global__ void __launch_bounds__(128) k_q_latent_pf(const __half* wt, const float* Q, float* QC) { // grid (x, T)
-    int t = blockIdx.y;
-    const float* q = Q + (uint64_t)t * 16384;
-    float* q_comb = QC + (uint64_t)t * N_HEAD * KV_DIM;
-    int gr = blockIdx.x * 8 + ((threadIdx.x >> 5) << 1) + ((threadIdx.x & 31) >> 4), l16 = threadIdx.x & 15;
-    int h = gr >> 9, j = gr & 511;
-    const __half* r = wt + (uint64_t)gr * QK_NOPE;
-    float acc = 0;
-    for (int i = l16 * 2; i < QK_NOPE; i += 32) {
-        float2 wv = __half22float2(*(const half2*)(r + i));
-        acc += wv.x * q[h * QK_HD + i] + wv.y * q[h * QK_HD + i + 1];
-    }
-    for (int o = 8; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, 16);
-    if (l16 == 0) q_comb[h * KV_DIM + j] = acc;
-    if (l16 == 1 && j < ROPE) q_comb[h * KV_DIM + KV_LORA + j] = q[h * QK_HD + QK_NOPE + j];
+__global__ void __launch_bounds__(128) k_qpack_pf(const float* Q, __half* QPH, float* QC, int T) { // grid (T, 64): q nope 段重排成 [h][T][192] half (批量 gemm 输入), rope 段直接透传进 QC
+    int t = blockIdx.x, h = blockIdx.y, tid = threadIdx.x;
+    const float* q = Q + (uint64_t)t * 16384 + h * QK_HD;
+    __half* d = QPH + ((uint64_t)h * T + t) * QK_NOPE;
+    for (int i = tid; i < QK_NOPE; i += 128) d[i] = __float2half(q[i]);
+    if (tid < ROPE) QC[(uint64_t)t * N_HEAD * KV_DIM + h * KV_DIM + KV_LORA + tid] = q[QK_NOPE + tid];
 }
 
-// prefill 稀疏注意力: grid (8 头组, T), 每 block 在线 softmax 扫完本 query 的选中集 (<=2048 或因果前缀), 直写 o_latent
-__global__ void __launch_bounds__(128) k_attn_pf(const uint8_t* cache, const __half* cscale, const float* QC, const int* pospf, float scale, const int* SEL, float* OLAT) {
+// prefill 稀疏注意力: grid (8 头组, T), 每 block 在线 softmax 扫完本 query 的选中集 (<=2048 或因果前缀), o_latent 以 half 写 [h][T][512] (uv 批量 gemm 输入布局)
+__global__ void __launch_bounds__(128) k_attn_pf(const uint8_t* cache, const __half* cscale, const float* QC, const int* pospf, float scale, const int* SEL, __half* OPH, int T) {
     __shared__ float sq[ATT_HG * KV_DIM];
     __shared__ float sp[ATT_HG][128];
     __shared__ float sml[ATT_HG][2]; // 运行 max / 本块 max
@@ -966,37 +967,9 @@ __global__ void __launch_bounds__(128) k_attn_pf(const uint8_t* cache, const __h
 #pragma unroll
     for (int h = 0; h < ATT_HG; h++) {
         float inv = 1.0f / sL[h];
-        float* dst = OLAT + ((uint64_t)t * N_HEAD + hg * ATT_HG + h) * KV_LORA;
-        *(float4*)(dst + tid * 4) = make_float4(o[h][0] * inv, o[h][1] * inv, o[h][2] * inv, o[h][3] * inv);
-    }
-}
-
-// uv 批量: grid (256/4, 64 头), 每 warp 一行, 权重解码一次后循环 T 个 token
-__global__ void __launch_bounds__(128) k_attn_uv_pf(const uint8_t* kvb, uint64_t rb, const float* OLAT, __half* ATT, int T) {
-    int h = blockIdx.y, r = blockIdx.x * 4 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
-    const uint8_t* row = kvb + ((uint64_t)h * KVB_ROW + QK_NOPE + r) * rb;
-    int j = lane >> 2, t0e = j * 32 + (lane & 3) * 8, c = t0e >> 6, hi = (t0e >> 5) & 1;
-    int qoff = 16 + c * 32 + (t0e & 31);
-    float wv[16];
-#pragma unroll
-    for (int sb = 0; sb < KV_LORA / 256; sb++) { // 权重解码一次 (每 lane 2 超块 x8 元素)
-        const uint8_t* blk = row + sb * 144;
-        float d = h2f(*(const uint16_t*)blk), dmin = h2f(*(const uint16_t*)(blk + 2));
-        float d6, m6;
-        scale_min_k4(blk + 4, j, d6, m6);
-        uint64_t qv = *(const uint64_t*)(blk + qoff) >> (4 * hi);
-#pragma unroll
-        for (int p = 0; p < 8; p++) wv[sb * 8 + p] = __half2float(__float2half(d * d6 * (float)(int)((qv >> (8 * p)) & 0xF) - dmin * m6));
-    }
-    for (int t = 0; t < T; t++) {
-        const float* x = OLAT + ((uint64_t)t * N_HEAD + h) * KV_LORA;
-        float acc = 0;
-#pragma unroll
-        for (int sb = 0; sb < KV_LORA / 256; sb++)
-#pragma unroll
-            for (int p = 0; p < 8; p++) acc += wv[sb * 8 + p] * x[sb * 256 + t0e + p];
-        acc = warp_sum(acc);
-        if (lane == 0) ATT[(uint64_t)t * 16384 + h * V_HD + r] = __float2half(acc);
+        __half* dst = OPH + (((uint64_t)(hg * ATT_HG + h)) * T + t) * KV_LORA;
+        ((half2*)dst)[tid * 2] = __floats2half2_rn(o[h][0] * inv, o[h][1] * inv);
+        ((half2*)dst)[tid * 2 + 1] = __floats2half2_rn(o[h][2] * inv, o[h][3] * inv);
     }
 }
 

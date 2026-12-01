@@ -56,9 +56,9 @@ CUdeviceptr G_po = 0, G_pml = 0; // 注意力 split 的分段输出 [16][64][512
 CUfunction F_attn_mrg;
 // ---- prefill chunk (批量 T<=256) ----
 const int PF_T = 1024, PF_TB = 16; // chunk 大小 (与 npu.h/kernels_glm_npu.cpp 的 PF_T 一致) / topk 子批 query 数
-CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qlat_pf, F_attn_pf, F_uv_pf, F_f32w_pf, F_quant8_pf;
+CUfunction F_gemm_q4k, F_gemm_f16w, F_embed_pf, F_addnorm_pf, F_norm_only_pf, F_rope_pf, F_qpack_pf, F_f16w_bh, F_q4k_bh, F_attn_pf, F_f32w_pf, F_quant8_pf;
 CUfunction F_resgu_pf, F_ressq_pf, F_resdn_pf, F_iscore_pf, F_ipost_pf, F_tkz_pf, F_tkh_pf, F_tkp_pf, F_tkc_pf, F_tks_pf, F_tkw_pf;
-CUdeviceptr P_x = 0, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_olat = 0, P_att = 0, P_aout = 0;
+CUdeviceptr P_x = 0, P_xh = 0, P_xh2 = 0, P_qa = 0, P_qah = 0, P_q = 0, P_kva = 0, P_qc = 0, P_qph = 0, P_oph = 0, P_att = 0, P_aout = 0;
 CUdeviceptr P_g = 0, P_u = 0, P_h16 = 0, P_fout = 0, P_ynpu = 0, P_gate = 0;
 CUdeviceptr P_ikraw = 0, P_iqraw = 0, P_iqh = 0, P_iw32 = 0, P_sel = 0, P_sc = 0, P_hist = 0, P_st = 0, P_cnt = 0, P_off = 0;
 CUdeviceptr P_pos = 0, P_toks = 0, P_xq8 = 0, P_xsx = 0, P_rg = 0, P_ru = 0, P_rh8 = 0, P_rhs = 0, P_restab_d = 0;
@@ -112,7 +112,9 @@ inline void p3(int i, double& tp) { if (G_prof_lv < 3 || G_capturing) return; Cu
 inline double pf() { return G_prof_on ? now_s() : 0; }
 double G_pp[8] = {}; // prefill 相位累计秒: 0 gpu前段(attn+gate+quant) 1 d2h 2 cpu路由 3 等npu 4 归约 5 投影+rope 6 indexer+topk 7 attn核+o
 int G_pp_n = 0; // 计入的 MoE 层数
+double G_pat[5] = {}; // prefill attn核+o 细分 (lv3): 0 q_latent 1 attn 2 uv 3 o_proj 4 add
 inline void ppf(int i, double& tp) { Cu::sync(); double n = now_s(); G_pp[i] += n - tp; tp = n; } // GPU 相位 (同步后计时), 调用处判 G_prof_lv
+inline void ppg(int i, double& tp) { if (G_prof_lv < 3) return; Cu::sync(); double n = now_s(); G_pat[i] += n - tp; tp = n; }
 inline void ppc(int i, double& tp) { double n = now_s(); G_pp[i] += n - tp; tp = n; } // CPU 相位 (不打断 GPU/NPU 并行)
 double now_s() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); } // NOLINT
 
@@ -510,11 +512,18 @@ void prefill_chunk(const int* toks, int T) {
             }
         }
         if (G_prof_lv >= 2) ppf(6, tp2); // indexer+topk
-        Cu::launch(F_qlat_pf, N_HEAD * KV_LORA / 8, T, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, P_q, P_qc);
-        Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, P_pos, SCALE, P_sel, P_olat);
-        Cu::launch(F_uv_pf, 256 / 4, N_HEAD, 128, base + OFF_KVB, RB_KVL, P_olat, P_att, T);
+        double tp3 = G_prof_lv >= 3 ? now_s() : 0;
+        Cu::launch3(F_qpack_pf, (unsigned)T, N_HEAD, 1, 128, P_q, P_qph, P_qc, T); // q nope -> [h][T][192] half, rope 透传进 QC
+        Cu::launch3(F_f16w_bh, gT, KV_LORA / 64, N_HEAD, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, 192, KV_LORA, P_qph, T, P_qc, (uint64_t)KV_LORA * 192, (uint64_t)T * 192, (uint64_t)KV_DIM, (uint64_t)N_HEAD * KV_DIM); // q_latent: 64 头批量 mma, 直写 QC 交错布局
+        ppg(0, tp3);
+        Cu::launch(F_attn_pf, N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, P_pos, SCALE, P_sel, P_oph, T);
+        ppg(1, tp3);
+        Cu::launch3(F_q4k_bh, gT, 256 / 64, N_HEAD, 128, base + OFF_KVB + 192 * RB_KVL, RB_KVL, KV_LORA, 256, P_oph, T, P_att, (uint64_t)KVB_N / N_HEAD * RB_KVL, (uint64_t)T * KV_LORA, (uint64_t)256, (uint64_t)16384); // uv: 64 头批量 mma, 直写 ATT half
+        ppg(2, tp3);
         Cu::launch(F_gemm_q4k, gT, D / 64, 128, base + OFF_O, RB_ATT, 16384, D, P_att, T, P_aout);
+        ppg(3, tp3);
         Cu::launch(F_add_extra, 512, 1, 256, P_x, P_aout, T * D);
+        ppg(4, tp3);
         if (G_prof_lv >= 2) ppf(7, tp2); // attn 核+uv+o
         Cu::launch(F_addnorm_pf, T, 1, 1024, P_x, (CUdeviceptr)0, (CUdeviceptr)0, norms_l + (uint64_t)D * 4, P_xh2, D, EPS_LN);
         if (L < N_DENSE) {
@@ -679,9 +688,10 @@ void glm_init(const char* dir, int gpu) {
     F_addnorm_pf = Cu::func("k_addnorm_pf");
     F_norm_only_pf = Cu::func("k_norm_only_pf");
     F_rope_pf = Cu::func("k_rope_kv_pf");
-    F_qlat_pf = Cu::func("k_q_latent_pf");
+    F_qpack_pf = Cu::func("k_qpack_pf");
+    F_f16w_bh = Cu::func("k_gemm_f16w_bh");
+    F_q4k_bh = Cu::func("k_gemm_q4k_bh");
     F_attn_pf = Cu::func("k_attn_pf");
-    F_uv_pf = Cu::func("k_attn_uv_pf");
     F_f32w_pf = Cu::func("k_gemv_f32w_pf");
     F_quant8_pf = Cu::func("k_quant8_pf");
     F_resgu_pf = Cu::func("k_res_gu_pf");
@@ -757,7 +767,8 @@ void glm_init(const char* dir, int gpu) {
         P_q = Cu::alloc((uint64_t)PF_T * 16384 * 4);
         P_kva = Cu::alloc((uint64_t)PF_T * KV_DIM * 4);
         P_qc = Cu::alloc((uint64_t)PF_T * N_HEAD * KV_DIM * 4);
-        P_olat = Cu::alloc((uint64_t)PF_T * N_HEAD * KV_LORA * 4);
+        P_qph = Cu::alloc((uint64_t)PF_T * N_HEAD * 192 * 2); // [h][T][192] half (q_latent 批量 gemm 输入)
+        P_oph = Cu::alloc((uint64_t)PF_T * N_HEAD * KV_LORA * 2); // [h][T][512] half (attn 输出 / uv 输入)
         P_att = Cu::alloc((uint64_t)PF_T * 16384 * 2);
         P_aout = Cu::alloc((uint64_t)PF_T * D * 4);
         P_g = Cu::alloc((uint64_t)PF_T * FF_DENSE * 4);
@@ -905,7 +916,9 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
             Npu::G_pf_tn = 0;
         }
         if (G_prof_lv >= 2) fprintf(stderr, "ℹ️ gpu前段细分(ms): 投影+rope %.2f indexer+topk %.2f attn核+o %.2f gate+quant %.2f\n", G_pp[5] * s, G_pp[6] * s, G_pp[7] * s, (G_pp[0] - G_pp[5] - G_pp[6] - G_pp[7]) * s);
+        if (G_prof_lv >= 3) fprintf(stderr, "ℹ️ attn核+o细分(ms): q_latent %.2f attn %.2f uv %.2f o_proj %.2f add %.2f\n", G_pat[0] * s, G_pat[1] * s, G_pat[2] * s, G_pat[3] * s, G_pat[4] * s);
         memset(G_pp, 0, sizeof(G_pp));
+        memset(G_pat, 0, sizeof(G_pat));
         G_pp_n = 0;
     }
     if (!out_logits) return;
