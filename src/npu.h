@@ -348,7 +348,7 @@ void pf_worker(int c) {
     }
 }
 
-void pf_layer(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t* meta) { // 主线程: 发布一层给 8 芯并等全部完成
+void pf_publish(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t* meta) { // 发布一层给 8 芯 (不等); 调用方保证 join 之前 host 缓冲不被改写
     G_pfl_layer = m;
     G_pfl_T = T;
     G_pfl_x = xu8;
@@ -356,8 +356,8 @@ void pf_layer(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t*
     G_pfl_meta = meta;
     G_pfl_done.store(0, std::memory_order_relaxed);
     G_pfl_gen.fetch_add(1, std::memory_order_release);
-    while (G_pfl_done.load(std::memory_order_acquire) < NCHIP) {}
 }
+void pf_join() { while (G_pfl_done.load(std::memory_order_acquire) < NCHIP) {} } // 等 8 芯本批完成 (含 y 回读)
 
 void start_workers() { for (int c = 0; c < NCHIP; c++) { G_workers.emplace_back(worker_main, c); G_workers.back().detach(); G_workers.emplace_back(pf_worker, c); G_workers.back().detach(); } } // detach: 进程退出时不触发 joinable terminate
 void start_token(int moe_cnt) {
