@@ -10,12 +10,14 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <immintrin.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -362,13 +364,32 @@ int G_slots_sh[TOPK_N];
 float G_wv_sh[TOPK_N];
 const uint8_t* G_repaux_sh = nullptr; // 指向 main 预量化好的 [xrep|xaux]
 std::vector<std::thread> G_workers;
+std::atomic<bool> G_run{false}; // 请求进行中: true = worker 死循环热自旋等工作, false = worker 停靠睡眠 (空闲不占 CPU)
+std::mutex G_run_mu;
+std::condition_variable G_run_cv;
+
+void workers_run(bool on) { // 发布工作的入口自动置 true (兼容不走引擎的直接调用), 引擎请求结束置 false
+    {
+        std::lock_guard<std::mutex> lk(G_run_mu);
+        G_run.store(on, std::memory_order_release);
+    }
+    if (on) G_run_cv.notify_all();
+}
+
+void worker_park() { // worker 空闲且无请求: 睡到下一个请求
+    std::unique_lock<std::mutex> lk(G_run_mu);
+    G_run_cv.wait(lk, [] { return G_run.load(std::memory_order_relaxed) || G_stop.load(std::memory_order_relaxed); });
+}
 
 void worker_main(int c) {
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "worker ctx");
     uint64_t seen = 0;
     while (!G_stop.load(std::memory_order_relaxed)) {
         uint64_t g = G_tok_gen.load(std::memory_order_acquire);
-        if (g == seen) { std::this_thread::yield(); continue; }
+        if (g == seen) {
+            if (!G_run.load(std::memory_order_relaxed)) worker_park();
+            continue;
+        }
         seen = g;
         Chip& ch = G_chips[c];
         int cnt = G_moe_cnt.load(std::memory_order_relaxed);
@@ -418,7 +439,10 @@ void pf_worker(int c) { // 新批优先: 一发布立即上传+排队 (与在飞
             pend[np++].T = pb.T;
             continue;
         }
-        if (np == 0) { std::this_thread::yield(); continue; }
+        if (np == 0) {
+            if (!G_run.load(std::memory_order_relaxed)) worker_park(); // 有在飞批时不停靠 (请求结束前必然收完)
+            continue;
+        }
         double t2 = pf_now();
         bool ok = poll_done(c, pend[0].seq);
         G_pf_t[c][2] += pf_now() - t2;
@@ -433,6 +457,7 @@ void pf_worker(int c) { // 新批优先: 一发布立即上传+排队 (与在飞
 }
 
 void pf_publish(int m, int T, const uint8_t* xu8, const float* aux, const uint8_t* meta) { // 发布一批 (不等); walk 保证最多领先在飞批 1 个, host 缓冲 join 前不改写
+    if (!G_run.load(std::memory_order_relaxed)) workers_run(true); // 停靠中则唤醒 (正常生成期间只是一次 relaxed load)
     uint64_t g = G_pfl_gen.load(std::memory_order_relaxed) + 1;
     G_pfl_slot[g & 1] = {m, T, xu8, aux, meta};
     G_pfl_gen.store(g, std::memory_order_release);
@@ -442,6 +467,7 @@ void pf_join_upto(uint64_t k) { while (G_pfl_done.load(std::memory_order_acquire
 
 void start_workers() { for (int c = 0; c < NCHIP; c++) { G_workers.emplace_back(worker_main, c); G_workers.back().detach(); G_workers.emplace_back(pf_worker, c); G_workers.back().detach(); } } // detach: 进程退出时不触发 joinable terminate
 void start_token(int moe_cnt) {
+    if (!G_run.load(std::memory_order_relaxed)) workers_run(true); // 停靠中则唤醒
     G_moe_cnt.store(moe_cnt, std::memory_order_relaxed);
     G_pub.store(-1, std::memory_order_relaxed);
     G_collect.store(0, std::memory_order_relaxed);

@@ -24,7 +24,16 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 
 ## 2. 请求字段
 
-支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里), `sampler_cpp` / `sampler_data` (自定义采样, 见 [custom_sampler.md](custom_sampler.md), 需要启动时带 `--sampler-rootfs`)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。
+支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里), `sampler_cpp` / `sampler_data` (自定义采样, 见 [custom_sampler.md](custom_sampler.md), 需要启动时带 `--sampler-rootfs`), `log_experts` (见下)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。
+
+### log_experts (记录选中的专家)
+
+请求带 `"log_experts": true` 时, 返回本次每个算过前向的 token 在 75 个 MoE 层各选中的 8 个专家 (统计频率、分析分配和布局用)。二进制按 `[token][75 层][8 个 uint8 专家 id]` 排列 (每 token 600 字节) 转 base64:
+
+- 范围: 从前缀缓存命中位置 (`start`, 命中的没算过没有) 到最后一个输出 token 之前 (最后一个没做前向, 没有它的记录)
+- 非流式: 响应顶层 `"experts": {"start": N, "data": "<base64>"}` (输入 + 输出连续, 按 `usage.prompt_tokens` 自行切分)
+- 流式: 两个 `choices` 为空的 chunk —— 输入部分在第一个 token chunk 之前, 输出部分在结束时 usage 之前, 字段同上 (`start` 分别是命中位置和 prompt 长度)
+- 不开时对性能零影响 (专家 id 本来就在 host 路由时产生, 记录只是逐层拷 8 字节); 开了也只是内存拷贝, 不碰 GPU 路径
 
 采样默认值是 GLM 官方 generation_config: temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`glm_sample`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 154820) + 结束 token (思考中换成 `</think>`, 思考中不能直接结束); 其余控制 token 不参与采样。结束 token 三个: `<|endoftext|>` `<|user|>` `<|observation|>`。
 

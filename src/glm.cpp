@@ -137,6 +137,10 @@ vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
 vector<uint8_t> G_gen_wasm, G_gen_cdata; // 自定义采样模块与 custom_data (glm_generate 里拷贝; wasm 空 = 内置采样)
 bool G_wasm_loaded = false; // 上一个实例还在 (下个请求不用自定义采样时卸载)
 char G_gen_err[600] = {}; // 本次生成的错误 (自定义采样加载/执行/返回值), 空串 = 正常; 结束后经 glm_gen_error 给 python
+const uint64_t EXP_LOG_TOK = (uint64_t)(N_LAYER - N_DENSE) * TOPK; // 专家记录每 token 字节数 (75 层 * 8 个 uint8 id = 600)
+bool G_log_experts = false; // 本请求记录每 token 选中的专家 (glm_generate 参数); 关闭时只多每层一个分支, 无任何其它开销
+uint8_t* G_exp_buf = nullptr; // 记录缓冲, 按 (位置 - G_exp_base) 索引: [token][75][8]; 懒分配 G_ctx 份虚拟内存 (不写的页不占物理内存), 复用不释放
+int G_exp_base = 0; // 记录起始位置 (= 前缀缓存命中位置, 命中的没算过没有记录)
 vector<int> G_gen_toks; // 本次生成的 prompt (容量 init 时预留)
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
@@ -289,6 +293,10 @@ void route_layer(int m) {
         G_fb_w[i] = w;
         if (e < 12) { npu_slots[i] = 0; npu_wv[i] = 0; toff[n_gpu] = (long long)(((uint64_t)m * 12 + e) * EXP_SLOT); tw[n_gpu++] = w; }
         else { npu_slots[i] = e - 12; npu_wv[i] = w; }
+    }
+    if (G_log_experts) { // 记录本层选中的专家 (G_pos = 当前在算的位置, glm_step 之后才 ++)
+        uint8_t* d = G_exp_buf + (uint64_t)(G_pos - G_exp_base) * EXP_LOG_TOK + (uint64_t)m * TOPK;
+        for (int i = 0; i < TOPK; i++) d[i] = (uint8_t)idx[i];
     }
     *(volatile int*)tab = n_gpu;
     *(volatile int32_t*)G_fl_route = G_fbase + m; // 表就绪 (graph 模式 GPU doorbell 等这个)
@@ -625,6 +633,12 @@ void pf_front(PfCtx& c, int L) { // 一层的 GPU 段 (attn 链 + 残差; moe �
             for (auto& th : ths) th.join();
             for (int th = 0; th < NTH; th++)
                 for (int e = 0; e < 244; e++) ecnt[e] += ecnt_th[th][e];
+        }
+        if (G_log_experts) { // 记录本 chunk 本层选中的专家 (s_sel8 单份、会被下一次路由覆盖, 必须就地拷出; 位置 = c.p0 + t)
+            for (int t = 0; t < T; t++) {
+                uint8_t* d = G_exp_buf + (uint64_t)(c.p0 + t - G_exp_base) * EXP_LOG_TOK + (uint64_t)m * TOPK;
+                for (int i = 0; i < TOPK; i++) d[i] = (uint8_t)s_sel8[t][i];
+            }
         }
         uint8_t* mh = P_meta_h[c.bi];
         int32_t* etab = (int32_t*)mh;
@@ -1276,6 +1290,10 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
         G_wasm_loaded = false;
     }
     G_pos = Cache::cache_begin(G_gen_toks.data(), n, G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
+    if (G_log_experts) { // 专家记录从命中位置开始; 缓冲懒分配 (malloc 虚拟内存, 开过一次后常驻复用)
+        if (!G_exp_buf) G_exp_buf = (uint8_t*)malloc((uint64_t)G_ctx * EXP_LOG_TOK);
+        G_exp_base = G_pos;
+    }
     glm_prefill(G_gen_toks.data() + G_pos, n - G_pos, G_gen_lg.data());
     Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_gen_out.clear();
@@ -1301,6 +1319,7 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
         Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
     }
     Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
+    Npu::workers_run(false); // 请求结束: NPU worker 停靠 (下个请求发布工作时自动唤醒), 空闲不烧 CPU
 }
 
 void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
@@ -1318,9 +1337,10 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
 }
 
 void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
-                  int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata) {
+                  int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata, int log_experts) {
     // n_cp 等是前缀缓存点 plan (glm.py cache_plan), 不用缓存传 0/空
     // wasm: 自定义采样模块 (n_wasm 字节, 0 表示用内置采样, 此时采样参数和 seed 不起作用), cdata: 交给 sampler_init 的 custom_data; 加载或采样失败时结束生成, 原因见 glm_gen_error
+    // log_experts: 记录每个算过的 token 选中的专家, 结束后经 glm_experts_* 读取
     {
         std::unique_lock<std::mutex> lk(G_gq_mu);
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
@@ -1337,6 +1357,8 @@ void glm_generate(const int* toks, int n, float temperature, int top_k, float to
             G_gen_ckey.assign(cp_key, cp_key + (size_t)n_cp * 32);
         }
         G_gen_err[0] = 0;
+        G_log_experts = log_experts != 0;
+        G_exp_base = 0;
         G_gen_wasm.assign(wasm, wasm + (n_wasm > 0 ? n_wasm : 0)); // python 的缓冲只在本调用内有效, 这里拷贝
         G_gen_cdata.assign(cdata, cdata + (n_wasm > 0 ? n_cdata : 0));
         G_gq.clear();
@@ -1359,6 +1381,12 @@ int glm_next(int* buf, int cap) {
 void glm_cancel() { G_gen_cancel.store(1); }
 
 const char* glm_gen_error() { return G_gen_err; } // 生成结束 (glm_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
+
+// 专家记录 (log_experts): 缓冲按 [token][75 moe 层][8 个 uint8 专家 id] 排列, 从 start (命中位置) 起每个算过前向的 token 一条
+// bytes 在生成结束后读; ptr/start 在 prefill 完成后 (第一个 token 已出) 即可读输入部分, 缓冲在下一次 glm_generate 前有效
+long long glm_experts_bytes() { return G_log_experts && G_pos > G_exp_base ? (long long)((uint64_t)(G_pos - G_exp_base) * EXP_LOG_TOK) : 0; }
+const uint8_t* glm_experts_ptr() { return G_exp_buf; }
+int glm_experts_start() { return G_exp_base; }
 
 void glm_cache_init(const char* dir) { // glm_init 之后调用; 模型标识 = 权重目录名 + attn 权重字节数 (换权重/量化需要换缓存目录)
     char tag[320];

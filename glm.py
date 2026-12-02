@@ -23,10 +23,13 @@ def load(model_dir, gpu=0, cache_dir=None):
     G_lib = ctypes.CDLL(os.path.join(ROOT, "src/cmake_build/libglm.so"))
     G_lib.glm_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
     G_lib.glm_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
+                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64, ctypes.c_int]
     G_lib.glm_next.restype = ctypes.c_int
     G_lib.glm_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
     G_lib.glm_gen_error.restype = ctypes.c_char_p
+    G_lib.glm_experts_bytes.restype = ctypes.c_longlong
+    G_lib.glm_experts_ptr.restype = ctypes.c_void_p
+    G_lib.glm_experts_start.restype = ctypes.c_int
     G_lib.glm_ctx.restype = ctypes.c_int
     G_lib.glm_cache_init.argtypes = [ctypes.c_char_p]
     G_lib.glm_init(model_dir.encode(), gpu)
@@ -53,6 +56,21 @@ def gen_error(): # 生成结束之后: 自定义采样出错时返回原因字�
     return e.decode() if e else None
 
 
+EXPERTS_TOK = 600 # 专家记录每 token 字节数: 75 个 moe 层 * 8 个 uint8 专家 id
+
+
+def experts_start(): # 专家记录的起始位置 (= 前缀缓存命中数, 命中的没算过没有记录); prefill 完成后可读
+    return G_lib.glm_experts_start()
+
+
+def experts_n(): # 生成结束之后: 已记录的 token 数 (最后一个输出 token 没做前向, 不在其中)
+    return G_lib.glm_experts_bytes() // EXPERTS_TOK
+
+
+def experts_data(tok_off, n_tok): # 读专家记录: 从第 tok_off 条起 n_tok 条, 每条 EXPERTS_TOK 字节 ([75 层][8 id]); 缓冲到下一次 generate 前有效
+    return ctypes.string_at(G_lib.glm_experts_ptr() + tok_off * EXPERTS_TOK, n_tok * EXPERTS_TOK)
+
+
 def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输出写入 token); 未启用时全 0
     out = (ctypes.c_int * 3)()
     G_lib.glm_cache_stats(out)
@@ -63,7 +81,7 @@ def ctx():
     return G_lib.glm_ctx()
 
 
-def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, wasm=None, wasm_data=None):
+def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, wasm=None, wasm_data=None, log_experts=False):
     # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置, 命中的缓存前缀从盘加载)
     # 采样默认值是 GLM 官方 generation_config (temperature 1.0, top_p 0.95), 其余中性关闭
     # thinking: 生成是否从思考中开始; 结束 token / 思考规则和采样都在 C++ 里 (glm_sample)
@@ -75,7 +93,7 @@ def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, tempe
     pos, hs, ks = cache if cache is not None and cache[0] else ([], b"", b"")
     cpos = np.asarray(pos, dtype=np.int32) if pos else None
     G_lib.glm_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, int(thinking), max_new_tokens,
-                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks, wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0)
+                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks, wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0, int(log_experts))
     buf = (ctypes.c_int * 256)()
     n, t1 = 0, None
     try:

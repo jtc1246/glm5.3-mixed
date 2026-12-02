@@ -219,7 +219,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     so = body.get("stream_options")
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
     return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
-            "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
+            "log_experts": bool(body.get("log_experts")), "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
 def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cached_tokens 用 OpenAI 的名字, 其余是前缀缓存统计
@@ -235,7 +235,7 @@ def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
     n = 0
     for tok in glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
-                            wasm=p["wasm"], wasm_data=p["wasm_data"], **p["sampling"]):
+                            wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"]):
         n += 1
         yield tok
     err = glm.gen_error() # 自定义采样出错时生成提前结束: 非流式 400, 流式在已发出的 token 后发 error 事件
@@ -365,11 +365,14 @@ class Handler(BaseHTTPRequestHandler):
         msg = {"role": "assistant", "content": dec.content}
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
-        self.send_json(200, {
+        out = {
             "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
             "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}],
             "usage": make_usage(p, n_out),
-        })
+        }
+        if p["log_experts"]: # [token][75 层][8 个 uint8 专家 id], 从 start 位置起 (命中的没有); 最后一个输出 token 没做前向, 不在其中
+            out["experts"] = {"start": glm.experts_start(), "data": base64.b64encode(glm.experts_data(0, glm.experts_n())).decode()}
+        self.send_json(200, out)
 
     def handle_stream(self, p, rid):
         base = {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()), "model": G_args.model_name}
@@ -379,6 +382,9 @@ class Handler(BaseHTTPRequestHandler):
         gen = generate_tokens(p)
         try:
             for tok in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
+                if p["log_experts"] and last is None: # 第一个 token 已出 = prefill 完成, 输入部分的专家记录在第一个 token chunk 之前单独发 (choices 为空)
+                    s = glm.experts_start()
+                    self.write_sse({**base, "choices": [], "experts": {"start": s, "data": base64.b64encode(glm.experts_data(0, len(p["ids"]) - s)).decode()}})
                 last = tok
                 n_out += 1
                 field, new = dec.push(tok)
@@ -387,6 +393,9 @@ class Handler(BaseHTTPRequestHandler):
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
             save_output(dec) # 客户端断开时也存 (客户端可能保留了已收到的部分)
+        if p["log_experts"] and last is not None: # 输出部分的专家记录 (最后一个输出 token 没做前向, 不在其中)
+            off = len(p["ids"]) - glm.experts_start()
+            self.write_sse({**base, "choices": [], "experts": {"start": len(p["ids"]), "data": base64.b64encode(glm.experts_data(off, max(glm.experts_n() - off, 0))).decode()}})
         fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
         if p["include_usage"]: # OpenAI: stream_options.include_usage 时在 [DONE] 前单独发一个 choices 为空、带 usage 的 chunk
             self.write_sse(fin)
