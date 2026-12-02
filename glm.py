@@ -23,9 +23,10 @@ def load(model_dir, gpu=0, cache_dir=None):
     G_lib = ctypes.CDLL(os.path.join(ROOT, "src/cmake_build/libglm.so"))
     G_lib.glm_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
     G_lib.glm_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
-                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
+                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint64]
     G_lib.glm_next.restype = ctypes.c_int
     G_lib.glm_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    G_lib.glm_gen_error.restype = ctypes.c_char_p
     G_lib.glm_ctx.restype = ctypes.c_int
     G_lib.glm_cache_init.argtypes = [ctypes.c_char_p]
     G_lib.glm_init(model_dir.encode(), gpu)
@@ -47,6 +48,11 @@ def cache_plan(ids):
     return (pos, b"".join(hs), b"".join(ks))
 
 
+def gen_error(): # 生成结束之后: 自定义采样出错时返回原因字符串, 正常返回 None
+    e = G_lib.glm_gen_error()
+    return e.decode() if e else None
+
+
 def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输出写入 token); 未启用时全 0
     out = (ctypes.c_int * 3)()
     G_lib.glm_cache_stats(out)
@@ -57,17 +63,19 @@ def ctx():
     return G_lib.glm_ctx()
 
 
-def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0):
+def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0, wasm=None, wasm_data=None):
     # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置, 命中的缓存前缀从盘加载)
     # 采样默认值是 GLM 官方 generation_config (temperature 1.0, top_p 0.95), 其余中性关闭
     # thinking: 生成是否从思考中开始; 结束 token / 思考规则和采样都在 C++ 里 (glm_sample)
     # cache: cache_plan 的返回值 (启用磁盘前缀缓存时), None 不用缓存
+    # wasm: 自定义采样模块 (wasm_sampler.compile 的结果), None 表示用内置采样 (有 wasm 时采样参数和 seed 都不起作用); wasm_data: 交给 sampler_init 的 custom_data (bytes)
+    # 自定义采样出错时生成提前结束, 生成器正常耗尽后用 gen_error() 查原因
     t0 = time.time()
     ids = np.asarray(prompt_tokens, dtype=np.int32)
     pos, hs, ks = cache if cache is not None and cache[0] else ([], b"", b"")
     cpos = np.asarray(pos, dtype=np.int32) if pos else None
     G_lib.glm_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, int(thinking), max_new_tokens,
-                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks)
+                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks, wasm, len(wasm) if wasm else 0, wasm_data, len(wasm_data) if wasm_data else 0)
     buf = (ctypes.c_int * 256)()
     n, t1 = 0, None
     try:

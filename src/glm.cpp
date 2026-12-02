@@ -18,6 +18,7 @@
 #include "cu.h"
 #include "cache.h"
 #include "npu.h"
+#include "wasm_sampler.h"
 
 using std::string;
 using std::vector;
@@ -133,6 +134,9 @@ struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, ma
 int G_gen_ncp = 0; // 本次生成的缓存点数 (0 = 不用缓存)
 vector<int> G_gen_cpos; // 缓存点位置
 vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
+vector<uint8_t> G_gen_wasm, G_gen_cdata; // 自定义采样模块与 custom_data (glm_generate 里拷贝; wasm 空 = 内置采样)
+bool G_wasm_loaded = false; // 上一个实例还在 (下个请求不用自定义采样时卸载)
+char G_gen_err[600] = {}; // 本次生成的错误 (自定义采样加载/执行/返回值), 空串 = 正常; 结束后经 glm_gen_error 给 python
 vector<int> G_gen_toks; // 本次生成的 prompt (容量 init 时预留)
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
@@ -1239,6 +1243,66 @@ int glm_ctx() { return G_ctx; }
 
 // 引擎模式 (与 qwen cuda 的队列结构相同, 单序列): glm_generate 把任务交给常驻生成线程 (prefill + decode + 采样), token 写进队列,
 // 每 token 无 python 调用; glm_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); glm_cancel 取消 (prefill 的 chunk 间与 decode 的每 token 处检查)
+int wasm_check(bool ok, int tok, int in_think) { // 自定义采样的结果: 出错或返回值不合法时返回 -1, 原因写在 G_gen_err (可采样集合与内置采样相同)
+    if (!ok) {
+        snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
+        return -1;
+    }
+    if (in_think) {
+        if (tok >= 0 && (tok < 154820 || tok == 154842)) return tok;
+        snprintf(G_gen_err, sizeof(G_gen_err), "sample 在思考中返回了不允许的 token %d (思考中只能是普通文本 [0, 154820) 或思考结束 token 154842, 不能直接结束)", tok);
+        return -1;
+    }
+    if (tok == 154842) {
+        snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了思考结束 token %d, 但本次%s", tok, G_ga.think ? "思考已经结束" : "不是 thinking 模式");
+        return -1;
+    }
+    if (tok >= 0 && (tok <= 154820 || tok == 154827 || tok == 154829)) return tok; // <= 154820: 普通文本 + <|endoftext|>
+    snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了不允许的 token %d (只能是普通文本 [0, 154820)、思考中的思考结束 token 154842、或结束 token 154820 / 154827 / 154829)", tok);
+    return -1;
+}
+
+void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
+    int n = (int)G_gen_toks.size();
+    bool wasm = !G_gen_wasm.empty();
+    if (wasm) { // 自定义采样: 新实例 + sampler_init; 失败则不 prefill, 本请求没有任何 token
+        G_wasm_loaded = true;
+        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think != 0)) {
+            snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
+            return;
+        }
+    } else if (G_wasm_loaded) { // 本请求不用自定义采样: 卸载上一个请求的实例
+        WasmSampler::unload();
+        G_wasm_loaded = false;
+    }
+    G_pos = Cache::cache_begin(G_gen_toks.data(), n, G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
+    glm_prefill(G_gen_toks.data() + G_pos, n - G_pos, G_gen_lg.data());
+    Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
+    G_gen_out.clear();
+    int in_think = G_ga.think;
+    for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
+        int t;
+        if (!wasm) t = glm_sample(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), in_think);
+        else { // 自定义采样 (fp16 logits 交给 wasm 的 sample)
+            int tok = -1;
+            bool ok = WasmSampler::sample(G_gen_lg.data(), tok); // 先算完再传参 (实参求值顺序不定, 不能嵌在调用里)
+            t = wasm_check(ok, tok, in_think);
+            if (t < 0) break; // 出错: 原因已在 G_gen_err, 本请求到此结束 (已输出的 token 保留, 缓存照常收尾)
+        }
+        if (in_think && t == 154842) in_think = 0;
+        G_gen_out.push_back(t);
+        {
+            std::lock_guard<std::mutex> lk(G_gq_mu);
+            G_gq.push_back(t);
+        }
+        G_gq_cv.notify_all();
+        if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
+        glm_step(t, G_gen_lg.data());
+        Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
+    }
+    Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
+}
+
 void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
     for (;;) {
         {
@@ -1246,26 +1310,7 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
             G_gq_cv.wait(lk, [] { return G_gen_job; });
             G_gen_job = false;
         }
-        int n = (int)G_gen_toks.size();
-        G_pos = Cache::cache_begin(G_gen_toks.data(), n, G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
-        glm_prefill(G_gen_toks.data() + G_pos, n - G_pos, G_gen_lg.data());
-        Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
-        G_gen_out.clear();
-        int in_think = G_ga.think;
-        for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
-            int t = glm_sample(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), in_think);
-            if (in_think && t == 154842) in_think = 0;
-            G_gen_out.push_back(t);
-            {
-                std::lock_guard<std::mutex> lk(G_gq_mu);
-                G_gq.push_back(t);
-            }
-            G_gq_cv.notify_all();
-            if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
-            glm_step(t, G_gen_lg.data());
-            Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
-        }
-        Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
+        gen_run();
         std::lock_guard<std::mutex> lk(G_gq_mu);
         G_gen_done = true;
         G_gq_cv.notify_all();
@@ -1273,7 +1318,9 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
 }
 
 void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
-                  int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key) { // n_cp 等是前缀缓存点 plan (glm.py cache_plan), 不用缓存传 0/空
+                  int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata) {
+    // n_cp 等是前缀缓存点 plan (glm.py cache_plan), 不用缓存传 0/空
+    // wasm: 自定义采样模块 (n_wasm 字节, 0 表示用内置采样, 此时采样参数和 seed 不起作用), cdata: 交给 sampler_init 的 custom_data; 加载或采样失败时结束生成, 原因见 glm_gen_error
     {
         std::unique_lock<std::mutex> lk(G_gq_mu);
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
@@ -1289,6 +1336,9 @@ void glm_generate(const int* toks, int n, float temperature, int top_k, float to
             G_gen_chash.assign(cp_hash, cp_hash + (size_t)n_cp * 32);
             G_gen_ckey.assign(cp_key, cp_key + (size_t)n_cp * 32);
         }
+        G_gen_err[0] = 0;
+        G_gen_wasm.assign(wasm, wasm + (n_wasm > 0 ? n_wasm : 0)); // python 的缓冲只在本调用内有效, 这里拷贝
+        G_gen_cdata.assign(cdata, cdata + (n_wasm > 0 ? n_cdata : 0));
         G_gq.clear();
         G_gq_rd = 0;
         G_gen_done = false;
@@ -1307,6 +1357,8 @@ int glm_next(int* buf, int cap) {
 }
 
 void glm_cancel() { G_gen_cancel.store(1); }
+
+const char* glm_gen_error() { return G_gen_err; } // 生成结束 (glm_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
 
 void glm_cache_init(const char* dir) { // glm_init 之后调用; 模型标识 = 权重目录名 + attn 权重字节数 (换权重/量化需要换缓存目录)
     char tag[320];

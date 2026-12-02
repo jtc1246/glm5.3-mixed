@@ -3,10 +3,11 @@
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 glm_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
 # --cache-dir: 缓存目录 (输出 token 缓存 sqlite; 以后的磁盘前缀缓存也放这里), 不指定则不启用
-import os, sys, json, time, uuid, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
+import os, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import glm
 import glm_tok
+import wasm_sampler
 
 EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # GLM 官方 generation_config, 客户端只能覆盖 temperature
@@ -195,11 +196,29 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     seed = body.get("seed")
     if seed is not None and not isinstance(seed, int):
         raise BadRequest("seed 必须是整数")
-    if body.get("sampler_cpp") is not None or body.get("sampler_data") is not None:
-        raise BadRequest("自定义采样 (sampler_cpp) 暂未支持")
+    wasm, wasm_data = None, None
+    if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
+        sd = body.get("sampler_data")
+        if sd is not None:
+            if not isinstance(sd, str):
+                raise BadRequest("sampler_data 必须是 base64 字符串")
+            try:
+                wasm_data = base64.b64decode(sd, validate=True)
+            except ValueError as e:
+                raise BadRequest(f"sampler_data 的 base64 不合法: {e}")
+            if len(wasm_data) > wasm_sampler.MAX_DATA:
+                raise BadRequest(f"sampler_data 解码后 {len(wasm_data)} 字节, 超过上限 {wasm_sampler.MAX_DATA}")
+        t0 = time.time()
+        try:
+            wasm = wasm_sampler.compile(body["sampler_cpp"])
+        except wasm_sampler.CompileError as e:
+            raise BadRequest(f"自定义采样编译失败: {e}")
+        log(f"ℹ️ 自定义采样模块 {len(wasm)} 字节, 编译 (或读缓存) {time.time() - t0:.2f}s, sampler_data {len(wasm_data) if wasm_data else 0} 字节")
+    elif body.get("sampler_data") is not None:
+        raise BadRequest("sampler_data 只能和 sampler_cpp 一起用")
     so = body.get("stream_options")
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
-    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed, "cache": cache,
+    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
             "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -214,7 +233,14 @@ def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cach
 def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= glm.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
-    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"], **p["sampling"])
+    n = 0
+    for tok in glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
+                            wasm=p["wasm"], wasm_data=p["wasm_data"], **p["sampling"]):
+        n += 1
+        yield tok
+    err = glm.gen_error() # 自定义采样出错时生成提前结束: 非流式 400, 流式在已发出的 token 后发 error 事件
+    if err is not None:
+        raise BadRequest(f"自定义采样出错 (已生成 {n} 个 token): {err}")
 
 
 class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇到 </think> 切换到正文; 文本原样, 不去掉任何字符
@@ -303,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         try:
             with G_lock:
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}, effort={p['effort']}, {p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
@@ -383,6 +409,8 @@ def main():
     p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认用引擎默认值 (GLM_CTX 环境变量, 1048576)")
     p.add_argument("--model-name", default="glm-5.3", help="对外返回的模型名; 请求里的 model 不校验")
     p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite); 磁盘前缀缓存以后也放这里")
+    p.add_argument("--sampler-rootfs", default=None, help="自定义采样的编译镜像 (tar, 由 wasm_sampler.py build-rootfs 生成, 与 qwen 的通用), 与 --cache-dir 一起指定后才能用请求的 sampler_cpp; 编译结果缓存在 <cache-dir>/wasm")
+    p.add_argument("--wasm-tmp-dir", default="/dev/shm", help="自定义采样编译用的临时目录, 每次编译在这里解压一份编译镜像 (约 360MB), 用完删除")
     G_args = p.parse_args()
     if G_args.ctx is not None:
         os.environ["GLM_CTX"] = str(G_args.ctx)
@@ -391,6 +419,9 @@ def main():
         G_cache_dir = open_cache_dir(G_args.cache_dir)
         open_tokdb(G_cache_dir)
         log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存 + 磁盘前缀缓存)")
+    wasm_sampler.init(G_args.sampler_rootfs, os.path.join(G_cache_dir, "wasm") if G_cache_dir else None, G_args.wasm_tmp_dir) # 编译缓存放在缓存目录里 (前缀缓存只认两位十六进制的子目录, 不受影响)
+    if G_args.sampler_rootfs:
+        log(f"ℹ️ 自定义采样: 编译镜像 {wasm_sampler.G_image}, 编译缓存 {wasm_sampler.G_dir}, 临时目录 {wasm_sampler.G_tmp}")
     glm_tok.load(G_args.tokenizer)
     glm.load(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
     server = ThreadingHTTPServer((G_args.host, G_args.port), Handler)

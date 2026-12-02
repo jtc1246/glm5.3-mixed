@@ -24,7 +24,7 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 
 ## 2. 请求字段
 
-支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。`sampler_cpp` (自定义采样) 暂未支持, 报 400。
+支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里), `sampler_cpp` / `sampler_data` (自定义采样, 见 [custom_sampler.md](custom_sampler.md), 需要启动时带 `--sampler-rootfs`)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。
 
 采样默认值是 GLM 官方 generation_config: temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`glm_sample`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 154820) + 结束 token (思考中换成 `</think>`, 思考中不能直接结束); 其余控制 token 不参与采样。结束 token 三个: `<|endoftext|>` `<|user|>` `<|observation|>`。
 
