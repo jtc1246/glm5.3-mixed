@@ -1,0 +1,97 @@
+# 实现与调优历史 (版本记录 / 性能演进 / 否决方案)
+
+2026-12-02 整理。当前实现见 docs/impl.md; 本文是时间线记录, 含被替换的旧实现、被证伪的方向和设计期预算, 供回溯用。全部发生在 2026-11-29 ~ 12-01 的四天内。
+
+## 1. 性能演进总表
+
+### decode (ms/token)
+
+| 版本 | 短 ctx | 256k | 1M | 关键变化 |
+|---|---|---|---|---|
+| v1 里程碑1 | 1500-2000 | — | — | GPU 单设备 + 专家盘上流式 |
+| v2 | 39 | — | — | 专家上 8 芯 + worker 预下发流水 |
+| v3-v5 | 31 | — | — | NPU 链/CUDA gemv 优化 |
+| v6-v9 | 29-30 | — | — | CPU/GPU 分工修正 + CUDA Graph |
+| v10 (fp8 KV) | 30.1 | 34.3 | 46.5 | DSA top-2048 + 1M |
+| v12 (Q8_0 KV) | 30.0 | 35.8 | 48.1 | 需求矫正 (KV 格式) |
+| **v17 (打分 mma)** | 30.6 | 32.0 | **34.1** | 1k→1M 曲线拉平 (+4ms) |
+
+### prefill (tok/s, 20k 整段)
+
+| 版本 | tok/s | 关键变化 |
+|---|---|---|
+| 逐 token | ~35 | — |
+| v11 (chunk 256) | 150 | 批量化首版 (fp16 激活) |
+| v12 (W4A8 回归) | 133-160 | 需求矫正 |
+| v13 (chunk 1024 两阶段) | 167 | k_pf_gu/k_pf_down 拆分 |
+| v14 (i8xi8 无修正) | 175 | 消 u8 零点修正项 |
+| v15 (NPU epilogue 批量化) | 197 | t4-major + pack 批量 |
+| v16 (q_latent/uv 批量 mma) | 236 | 标量 gemv → tensor core |
+| v17 (indexer 打分 mma) | 243 | 兼拉平 decode 深 ctx |
+| v18 (跨 chunk 流水) | 383 | GPU front 藏进 NPU 窗口 |
+| v19 (y f16 回传 + 上传重叠) | 435 | NPU 批 33→~25ms |
+| **v20 (attn FA2 mma)** | **504** | attn 核 12.3→5.9ms |
+
+深 ctx prefill (一对 2048, bench_pf_ctx): v17 串行单 chunk 浅 ~290 / 1M 169 → v18 流水 370 / 236 → v20 478 / 280 tok/s。
+
+## 2. 版本时间线
+
+- **v1 里程碑1** (11-29): GPU 单设备 + 专家盘上流式, 正确性优先, 逐层 numpy 对照 ~1e-5
+- **v2** (11-29): 专家上 8 芯 NPU (W4A8 TP), worker 预下发流水 + q4k kernel 优化, 100→39ms
+- **v3** (11-30): gu kernel NI=4→16 (每核独吞一专家, 107→180GB/s, 磁盘不动、加载期 ni4→ni16 字节置换) + k_silu_qx8 融合; 单芯链 213→158µs
+- **v4** (11-30): GPU↔CPU 全面 DMA+自旋 (消灭热路径 cuMemcpy/sync); kv_b 读数减半 (uv 原位解码 + q_latent 加载期转置 f16); lm_head 转 Q8_0。教训: route 3.1ms 里大部分是同步点在"顺便"消化 GPU 积压, 删传输本身只省 0.5ms
+- **v5** (11-30): decode gemv 换 qwen 系 (fp16 内积, uint4 大载入, split-k o_proj); 带宽达成率结论: gemv 已贴墙 (qa+kva ~1000, qb ~1140 GB/s, 峰 1338), 早前 "660GB/s" 是把单 block norm 和发射间隙算进分母的测量错误
+- **v6** (11-30): route top8 从 GPU 撤回 CPU (256 元素一维操作, GPU 核删除); k_add 取消 (归约折入下一层 add_norm 零拷贝)。原则: 一维小计算放 CPU
+- **v7** (11-30): x 量化搬 CPU (qx8_avx512, 1.1µs, 与片上逐字节一致), NPU 链砍到 3 kernel
+- **v8** (11-30): k_gemv2_glu / k_rope_kv 融合, 每层 launch 17→13
+- **v9** (11-30): 整 token CUDA Graph (4 变体) + GPU doorbell (k_spin_ge)。实测与非 graph 持平 (29ms): GLM 的 CPU 发射本就藏在 GPU+NPU 串行链后面, 不在关键路径 (qwen_cuda 受益大是因为无 host 汇合点); graph 保留 (结构更干净)
+- **v10** (11-30): DSA top-2048 + 1M ctx + KV fp8 e4m3; indexer 打分核曾因 smem bank 冲突 47ms→17ms@1M; radix select 3 轮精确版; graph 4 变体
+- **v11** (11-30): prefill 批量化 (chunk≤256): GPU tensor core gemm (移植 qwen gemm_body) + 批量小 kernel + NPU k_pf_moe (fp16 激活) + 16-query 子批 topk; 150 tok/s
+- **v12** (11-30): **需求矫正** — v10 的 e4m3 KV 与 v11 的 prefill fp16 激活均属擅自偏离, 全部改正: KV → Q8_0 (ggml 块语义), prefill 专家 → W4A8 (u8 池 + 修正项 epilogue, 与 decode 量化语义逐位一致)
+- **v13** (11-30): chunk 1024 + NPU 两阶段 (k_pf_gu expert-parallel + k_pf_down row-parallel, 8MB hp 交接池); 拆分动机 = 单 kernel y8 缓冲 OOM (odd 芯 free 虚高, 实际余量 100-230MB)。修掉 hoff DataCopy 976B 非 32B 整倍数读垃圾 (弥散非确定性错误, 补到 248 个 i32) 和 P_meta_h 漏分配段两个真 bug; PF_T=2048 实测仅 +1%, 否决
+- **v14** (11-30): prefill 专家 i8xi8 mmad 消全部零点修正项 (x 直传 i8, 权重 nibble 片上转符号; m200 无 vxor/vshl 用 Or/And/Sub + Muls x16 组合); epilogue tile 化; 数值升到 2e-7 级; GLM_PROF prefill 相位
+- **v15** (12-01): NPU epilogue/pack 指令批量化: t4-major Mul 形状 (**MulAddDst 的 src1RepStride 非零 = aicore exception**, 拆成 Mul+Mul+大 rep Add, 多一次 f32 舍入 ULP 级), sxb 广播每 g 一次, /16 并入 sx (2 的幂逐位不变), pack16u8 rep 跨 16 行; 单芯 kernel 30.8→23.1ms
+- **v16** (12-01): q_latent/uv 从标量 gemv (~2.5 TFLOPS) 换批量 per-head tensor core gemm (5.43→0.20 / 6.37→0.15ms); gemm_body 加 y 行距 + half 输出; k_attn_pf 输出 half [h][T][512]
+- **v17** (12-01): indexer 打分 mma (fp8→f16 smem + m16n8k16 f32 累加 + relu·w 归约): decode@1M 48→34ms, prefill indexer+topk 3.0→1.2ms/层; 新核与 numpy f32 参考 3e-7 (旧 f16 hfma2 累加核 ~1e-2); 单元测试 test_idx_mma.py + glm_idx_dbg 导出
+- **v18** (12-01): **跨 chunk 错层流水** (用户方案, 替代原切半设想): NPU 保持整 chunk 批, 两 chunk 错一层交错, front 藏进 NPU 窗口; 流水 vs 串行逐位一致; 243→383
+- **v19** (12-01): y 回传 f16 (回读 25→12.5MB, 原子加必须 f32 故末尾转换 pass) + 上传/排队与在飞 kernel 重叠 (per-gen 参数槽 + 设备缓冲奇偶双份); 383→435
+- **v20** (12-01): prefill attn 核 FA2 风格 mma (k_attn_pf_mma): K 反量化一次供 QK/PV (旧核重复 16 次), S 按 k 维 4 warp 分摊, P f16 过 smem; 12.3→5.9ms; 435→504
+
+## 3. 否决与证伪记录 (省得再走一遍)
+
+- **down 紧凑写 + 芯内归并** (12-01, 实现并实测后回滚): 把 tixl.GetValue+原子加散射换成紧凑池顺序写, gemm 侧只省 ~0.2ms, 而归并必须把 partial 再读一遍 (25MB + y RMW ≈ +2.7ms 带宽硬成本), 净 −2.5ms 负优化。**结论: down 的固定成本在输出 DMA 描述符数量 (行数x列块) 和 epilogue 指令上, 散射形式无关紧要; 任何 pool+归并方案数学上注定劣于原子散射**。废弃 patch 存 tests/down_compact_experiment.patch, 参考 dump tests/pf_down_ref_old.f32
+- **半 chunk 错层流水** (设计期否决): token 切半后 NPU 每专家权重搬运固定成本不随 token 减半 (~7ms), 半批 kernel ~15ms 而非 12, 上限 ~310-330; 跨 chunk 方案 (v18) 保持整批效率上限 ~380, 且设备缓冲零增加
+- **NPU 整层融合** (11-30): k_moe_layer 单 kernel + GM 槽位屏障 x3 实测 175µs vs 分链 158µs — 310P 预入队+FAST_LAUNCH 的 kernel 边界仅 ~5-7µs, 比核间 GM 屏障便宜, 链式小 kernel 不值得融合
+- **aclrtMemcpyAsync** (11-30): 流尾 d2h / 独立流 h2d 每批 +240µs (runtime 慢路径), doorbell 体系必须全同步拷贝
+- **单次上传铃嵌尾字** (11-30): 单 DMA 内写序无保证, 省 6µs 不值得静默撕裂风险
+- **PF_T=2048** (11-30): 仅 +1% 且 NPU/GPU 缓冲翻倍
+- **route top8 放 GPU (k_route_top)** (v4→v6): 256 元素一维操作, GPU 做纯亏, 撤回 CPU
+- **KV fp8 e4m3 / prefill fp16 激活** (v10/v11→v12): 擅自偏离既定量化方案, 用户指正后全改 (KV 必须 Q8_0 llama.cpp 系, 专家计算必须 W4A8)
+- **注意力权重 TP 到 NPU** (设计期): MLA 的 KV 是 64 头共享 latent, 切头不切 KV → 每层广播 2048 行 x8 芯 25ms, 死; 只切两端 (o_proj/q_a q_b) 省 ~3ms 付 4.7ms 汇合费, 净亏。o_proj TP 的 break-even hop ≈11.5µs 与 doorbell 实测 12.2 几乎重合, 若未来汇合点压到 10µs 以下可重评
+- **split-KV 到 NPU / 溢出 KV 放 NPU**: 见 allocation_and_quant.md §4 (容量零和 + 汇合点净亏)
+- **unsloth GGUF 做注意力来源**: 实扫发现注意力全是 Q8_0 非 q4_K, 无可取部分 (allocation_and_quant.md §3)
+
+## 4. 流水化踩坑记录 (v18-v20)
+
+- **P_sel 是跨层携带的 per-chunk 状态** (只有 21 个 indexer 层写, 其余层沿用): 单份时 front(B,L) 的 topk 覆盖 A 后续层要用的 sel → DSA 活跃的流水对确定性错误, 而 chunk=1024 的常规测试恰好测不到 (长 prompt 只有一对且 B 不跨 2048)。定位: dbg_pipe.py 逐位对拍 (1500 无 DSA 过 / 2850 挂) + glm_dbg_kvrow 全层 x 采样位 KV 二分 (首分歧 pos=2048 层 4 → 层 3 attn 用错 sel)。教训: 流水化前先枚举所有"写一次、跨层读"的缓冲
+- host pinned 缓冲 (meta/xu8/xaux/ynpu/restab) 的竞态根源是**读发生在执行时** (worker memcpy / async h2d / 零拷贝 kernel), 发布下一批时 CPU 就会改写 — 全部按 chunk 双份
+- 归约/回读与新批的重叠依赖时间裕量 (worker y 回读在 kernel ~20ms 之后, 归约 ~2.8ms): y16 设备缓冲做了奇偶双份结构性消除一处; pfy_pin 复用仍靠裕量, kernel 若未来 <5ms 需重审
+- attn mma 的 fragment 映射验证技巧: **pos-0 链逐位对比** (单 key 时 P=1、O=V, 任何布局错must炸), 比端到端 KL 定位快得多
+
+## 5. 设计期预算 (2026-11-29, 保留作对照)
+
+decode 单流预算 (v9 doorbell 单价标定): attention 段 7.27GB/5.8ms + FFN 段 max(NPU 7.9, GPU 2.6) + 同步 2.5-4.5ms + CPU ~2ms = **短 ctx ~18-20ms (50-55 tok/s) / 1M ~21-23ms**。实际落点 30.6/34.3ms — 差距在小 kernel 执行与管线排空 (非发射开销, graph 消不掉, v9 已证)、NPU 同步 API 单价 (~6µs x4/层) 与每层切片小 (20MB vs qwen 155MB) 的固定单价占比; gemv 本身已贴墙 (达成率 75-85%)。进一步路线: 错峰 micro-batch (B≥2 吞吐翻倍, 单流延迟不变)。
+
+prefill 设计期预估 1000-3000 tok/s (广播 28.8GB/s 合计, GPU 归并卸载省 19x 流量); 当前 504 (20k) 的差距在 NPU kernel 固定成本 (epilogue 残余/pack/权重 MTE2 未流水) 与深 ctx 的 radix 扫描/attn gather DRAM。
+
+POC 验证记录 (全部通过, 微基准目录已清理, 结论在此): 单进程 CUDA+ACL 共存; 多线程并发小 memcpy 不串行化 (8 线程 4B 同步拷贝近线性, 扇出往返 21.5µs); 拥塞下 4B 延迟有界 (p99<47µs, 小拷贝过打满方向 +10-37µs, decode 期 PCIe 空闲维持 5.8µs); 22GB pinned+mapped 3.2s 分配、zero-copy 乱序 gather 23.5GB/s; KV Q8_0 过线 (贪心与 fp16 基线逐字一致, KL 2.5e-3)。
+
+## 6. (历史) gpustack 回退时的非专家三方案
+
+若 Pollard 专家抽查不过线回退 gpustack (非专家为官方 FP8 原值) 时的处理选项, 当时倾向 C, 后因 Pollard + 官方 fp8 自转 q4_K 路线落地而未用:
+
+| 方案 | 注意力读数 | GPU 固定权重 | KV 预算→GPU ctx | 短 ctx decode 预估 |
+|---|---|---|---|---|
+| A. fp8 原样 (零重量化) | 12.97GB | ~20.1GB | 17.3GB → 385k | ~41 tok/s |
+| B. 全转 int4 g128 (重量化 13B) | 6.83GB | 12.0GB | 25.4GB → 566k | ~51 tok/s |
+| C. 折中: 只转 q_b+o_proj (81%, 最钝; kv_a/kv_b 保 fp8) | ~8.0GB | ~15.1GB | 22.3GB → ~497k | ~49 tok/s |

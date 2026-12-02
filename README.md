@@ -2,7 +2,7 @@
 
 GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
 
-当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~30ms/token (33 tok/s)**, 256k 35.8ms (28 tok/s), 1M 48.1ms (20.8 tok/s); prefill 批量 (chunk 1024, GPU tensor core gemm + NPU **W4A8** 两阶段批量 i8xi8 mmad 无修正项, 与 decode 量化语义数学恒等) **~175-210 tok/s** (20k 稳态 175)。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 2.6k/20k 大海捞针通过 (详见 docs/allocation_and_quant.md §4.6 v10-v14)。
+当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~31ms/token (33 tok/s)**, 256k 32.3ms, **1M 34.3ms (29 tok/s)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU **W4A8** 两阶段 i8xi8 mmad, 与 decode 量化语义数学恒等) **20k 整段 504 tok/s, 1M 深度 280 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 docs/impl.md, 版本历史见 notes/opt_history.md)。
 
 ## 用法
 
@@ -15,10 +15,11 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 ## 目录
 
-- `docs/` — 设计文档: `allocation_and_quant.md` (分配/量化/KV/时间预算/实测进度), `local_format.md` (纯二进制权重布局规范)
+- `docs/` — 设计文档: `allocation_and_quant.md` (显存分配与量化方案), `impl.md` (当前引擎实现: decode/prefill 路径、kernel、调度、性能), `local_format.md` (纯二进制权重布局规范)
+- `notes/` — 历史记录: `opt_history.md` (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
 - `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `cu.h` + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
-- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_repack (npu_packed 固化格式校验), cmp_run (改动前后 logits 对照工具), bench_ctx (各 ctx decode 压测), fp8_ref (e4m3 numpy 参考实现)
+- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), test_repack (npu_packed 固化格式校验), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现)
 - `vendor/` — gguf-py (官方 q4_K 解码) 与 compressed-tensors 解包参考; `llama.cpp/` 为浅 clone (不入库, 编译 libggml-base.so 供离线量化用: `git clone --depth 1 https://github.com/ggml-org/llama.cpp vendor/llama.cpp`)
 
 ## 权重
