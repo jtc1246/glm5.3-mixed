@@ -1,13 +1,13 @@
 # GLM-5.3 混合推理 (RTX 6000D + 4x Atlas 300I Duo) 分配与量化方案
 
-2026-11-29 定稿, 2026-12-02 拆分重排 (实现细节见 docs/impl.md, 版本历史/调优记录/设计期预算见 notes/opt_history.md)。基于: 官方权重逐张量统计 (调研期 tensors.json), 买卡前可行性调研 ([qwen3.8_27b_reference/notes/bigmoe_research.md](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/notes/bigmoe_research.md)), 本机实测。数字由 scripts/alloc_calc.py 计算, 改方案改脚本即可重算。
+2026-11-29 定稿, 2026-12-02 拆分重排 (实现细节见 docs/impl.md, 版本历史/调优记录/设计期预算见 notes/opt_history.md)。基于: 官方权重逐张量统计 (调研产物, 仓库外), 买卡前可行性调研 ([qwen3.8_27b_reference/notes/bigmoe_research.md](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/notes/bigmoe_research.md)), 本机实测。数字由 scripts/alloc_calc.py 计算, 改方案改脚本即可重算。
 
 ## 1. 硬件现状 (2026-11-29 全部实测验证)
 
 - 4x Atlas 300I Duo = 8x 310P3 (davinci0-7), ECC 全关, 每芯显存 47253/46765 MB, 扣除设备侧常驻 ~1.6GB 和 workspace 预留 1GB 后**每芯可用 ~43GB, NPU 池共 346.5GB**; w4a8 gemv 实测 ~185GB/s/芯
 - RTX 6000D 84GB (85651MiB), 纯读 1338GB/s, PCIe 5.0 x16 (pinned d2h 57GB/s)
 - **PCIe 拓扑 (实测修正了调研期假设)**: 4 卡全部挂在同一 PCIe switch 级联下, **共享一条 Gen4 x16 上行**; 单卡独跑 d2h 26.3 / h2d 28.8 GB/s, 多卡同跑合计恒 ~28.8 GB/s, 按卡层级均分、work-conserving (慢流全额保证)、加入退出即时重分配、d2h/h2d 全双工互不抢占。GPU 走独立 PCIe5 x16, 与 NPU 传输完全不互相影响
-- **单进程同时使用 CUDA + ACL 已验证** (tests/cuda_npu_mix): 交替调用、双线程并发传输均正常且各自满速
+- **单进程同时使用 CUDA + ACL 已验证** (POC 代码在仓库外): 交替调用、双线程并发传输均正常且各自满速
 - host: EPYC 9115 16C/32T, 内存带宽天花板 ~138GB/s, 设备 DMA 大流量期间 CPU 可用带宽按 ~45GB/s 设计
 
 ## 2. 模型结构 (zai-org/GLM-5.3, FP8 E4M3 原生 + 128x128 块 scale, 文件 703.7GiB)
@@ -50,8 +50,8 @@
 - 注意力为何业界普遍保 8bit: 发布者都是 batch 场景, 注意力仅占参数 1.7%, 压缩收益≈0 而风险集中 (dense 路径误差 78 层累积、kv_a/b 误差写进 KV 永久保留、无 MoE 稀疏稀释) — 是"没动机"而非"不可行", Pollard 的实测 (+0.05 ppl) 证明 GPTQ 下 int4 可行
 
 **GPU 侧非专家: 从官方 zai-org/GLM-5.3 的 FP8 原值直接量化 q4_K** (dequant fp8 精确还原 → q4_K 首次量化, 不算二次量化):
-- 官方非专家张量已范围下载 (scripts/fetch_official_nonexpert.py): 1860 个张量 19.21GiB → models/glm53_official_nonexpert/nonexpert.safetensors
-- ✅ 转换完成 (scripts/convert_cuda_q4k.py): 编码器 = vendor 的 llama.cpp 编译出 libggml-base.so + ctypes 调官方 ggml_quantize_chunk; 注意力 5 投影 x78 层 + 共享专家 x75 + dense x3 = 624 个张量全转 q4_K, 抽检往返误差均值 0.0756 / 最大 0.1119; embed/lm_head/gate/norm bf16 透传, indexer fp8+scale 透传; 产物 models/glm53_cuda_part/cuda_weights.safetensors 12.54 GiB, GPU 固定权重落地 13.5GB
+- 官方非专家张量已范围下载 (scripts/fetch_official_nonexpert.py): 1860 个张量 19.21GiB → models/glm53_official_nonexpert/nonexpert.safetensors (仓库外)
+- ✅ 转换完成 (scripts/convert_cuda_q4k.py): 编码器 = vendor 的 llama.cpp 编译出 libggml-base.so + ctypes 调官方 ggml_quantize_chunk; 注意力 5 投影 x78 层 + 共享专家 x75 + dense x3 = 624 个张量全转 q4_K, 抽检往返误差均值 0.0756 / 最大 0.1119; embed/lm_head/gate/norm bf16 透传, indexer fp8+scale 透传; 产物 models/glm53_cuda_part/cuda_weights.safetensors (权重根目录下, 仓库外) 12.54 GiB, GPU 固定权重落地 13.5GB
 
 **备选/对照: gpustack/GLM-5.3-W4A8 (372.3 GiB)**, 若 Pollard 专家精度不过线则回退: 路由专家 int4 sym g128 (RTN + 逐组 MSE clip), 与 RedHatAI Qwen INT4 完全同格式, repack 管线直接套用; 评测扎实 (GPQA 90.28 vs 官方 89.65, NLL +0.001 nats)。回退时非专家的三方案比较见 notes/opt_history.md。
 
@@ -78,7 +78,7 @@
 
 - GPU 段 = sink 段 (开头几 k token, DSA 常选) + 最近窗口的全部层
 - **host pinned 21.7GB 接溢出** (中段较老 token)。DSA 每层只注意 top-2048 个 token, host 侧只需按索引取行。**每 token 上传量**: 最坏 (2048 全落 host) 1.18MB/层 x78 = ~92MB/token, 按 host 份额 46% 均匀期望 ~42MB, 实际更低 (选择偏最近段/sink 段)。(对照: 若无 DSA, host 段全量参与是 20GB 级/token, 1M 方案根本不成立)
-- **取行机制首选 GPU DMA 直拉 (zero-copy)**: host KV 区 cudaHostAlloc 映射后, GPU gather kernel 拿着 topk 的设备端索引直接读进显存 staging — 全程 GPU stream 内部, 索引零往返、零 host 同步点。已实测 (tests/host_pin, 从 git 历史找回): 22GB pinned+mapped 3.2s 分配成功 (ulimit -l 不约束 CUDA 锁页); 乱序 576B gather 23.5 GB/s / 50µs/层 < 每层计算, 可流水隐藏; CPU gather 方案 (~3ms 且多同步点) 为备胎
+- **取行机制首选 GPU DMA 直拉 (zero-copy)**: host KV 区 cudaHostAlloc 映射后, GPU gather kernel 拿着 topk 的设备端索引直接读进显存 staging — 全程 GPU stream 内部, 索引零往返、零 host 同步点。已实测 (POC tests/host_pin, 已从仓库清理, git 历史可找回): 22GB pinned+mapped 3.2s 分配成功 (ulimit -l 不约束 CUDA 锁页); 乱序 576B gather 23.5 GB/s / 50µs/层 < 每层计算, 可流水隐藏; CPU gather 方案 (~3ms 且多同步点) 为备胎
 - host RAM 占用: KV 21.7GB pinned + staging, 124GB 内无压力
 
 **变体评估: split-KV 注意力 TP 到 NPU** (KV 按 token 段均分 4 卡+GPU)。架构成立 (MLA absorbed 形式设备侧不需要权重), 但单流下被否: ① 容量守恒 — 设备总显存减权重恒余 25.4GB 给 KV, 与分布无关 (NPU 放 KV ⇄ 专家挤到 GPU 1:1 置换), 纯零和; ② 速度净亏 — 每层新增 4 卡广播+合并汇合点 ≈ +4.7ms, 收益 <1ms。**翻盘条件**: batch 场景或 ctx>1M/多会话 KV 超出设备池。
