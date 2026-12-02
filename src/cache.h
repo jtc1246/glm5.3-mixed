@@ -5,9 +5,10 @@
 // 每个缓存点一个目录 <dir>/ab/cd/<64 hex key>: metadata.txt (文本, 最后写, 末行 END 才有效) + kvcache.bin (本段 KV, direct IO)
 // kvcache.bin = 若干子段依次存放 (大段按 SUB_TOK 切, 输出按 FLUSH_OUT 追加), 每子段补齐 4096, 子段 token 数列在 metadata 的 kv_segments
 // 子段内布局: [78 层 量化值 len*576][78 层 scale len*36][21 个 indexer len*128], 紧密拼接
-// 线程: 一个写盘线程, 只做文件 IO (Job 自包含: 路径/元数据文本/数据都在生成线程拷好); 所有 GPU 拷贝在生成线程
+// 线程: 一个写盘线程, 只做文件 IO (Job 自包含: 路径/元数据文本/数据都在生成线程拷好); 加载读盘是 RD_TH 个常驻 worker, 整个文件按 RD_CHUNK 切块一次性入队 (RD_WIN 限内存), 生成线程按块序消费 h2d, 读/传流水; 所有 GPU 拷贝在生成线程
 // 时序: 第一个 token 之前等输入点全部写完 (pf_done), 结束 (含取消) 前等全部写完 (finish); 写盘慢只会压后台队列 (有字节上限), 不阻塞计算
 #include <algorithm>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -95,6 +96,9 @@ const size_t AL = 4096; // direct IO 对齐 (子段补齐)
 const int SUB_TOK = 8192; // 输入大段按这个 token 数切子段 (限制单次 d2h 缓冲 ~413MB)
 const int FLUSH_OUT = 1024; // 输出阶段每这么多 token 追加一个子段
 const size_t QCAP = 4ull << 30; // 写盘队列字节上限 (超过时生成线程等, 正常不会发生)
+const int RD_TH = 8; // 常驻读取 worker 线程数
+const size_t RD_CHUNK = 16 << 20; // 每个读取任务的字节数 (AL 的倍数, 保证 O_DIRECT 偏移对齐)
+const size_t RD_WIN = 64; // 读取窗口: 在读 + 读完未消费的块数上限 (限制在飞内存 64*16M = 1G)
 const size_t MBUF = 8 << 20; // metadata 最大字节数
 
 inline size_t al(size_t x) { return (x + AL - 1) & ~(AL - 1); }
@@ -178,6 +182,40 @@ bool read_all(int fd, void* b, size_t n, uint64_t off) {
         d += r;
     }
     return true;
+}
+
+struct RdTask { // 读取任务: 读 fd 的 [off, off+n), worker 自己分配缓冲, 读完填入 G_rd_bufs[seq]
+    int fd;
+    size_t n;
+    uint64_t off;
+    size_t seq; // 本次加载内的块号
+};
+
+std::mutex G_rd_mu;
+std::condition_variable G_rd_cv;
+std::deque<RdTask> G_rdq; // 块号递增入队
+std::vector<uint8_t*> G_rd_bufs; // 本次加载各块的缓冲 (worker 填入, 消费侧 free)
+std::vector<uint8_t> G_rd_state; // 本次加载各块状态: 0 未完成, 1 成功, 2 失败
+size_t G_rd_cons = 0; // 已消费块数 (窗口按它推进)
+std::thread G_rd_th[RD_TH];
+
+void reader_loop() { // 常驻读取 worker: 队首块进入窗口才领取
+    for (;;) {
+        RdTask t;
+        {
+            std::unique_lock<std::mutex> lk(G_rd_mu);
+            G_rd_cv.wait(lk, [] { return !G_rdq.empty() && G_rdq.front().seq < G_rd_cons + RD_WIN; });
+            t = G_rdq.front();
+            G_rdq.pop_front();
+        }
+        uint8_t* buf = (uint8_t*)aligned_alloc(AL, t.n);
+        bool ok = read_all(t.fd, buf, t.n, t.off);
+        if (!ok) fprintf(stderr, "⚠️ 缓存读取失败 off=%lu n=%zu: %s\n", (unsigned long)t.off, t.n, strerror(errno));
+        std::lock_guard<std::mutex> lk(G_rd_mu);
+        G_rd_bufs[t.seq] = buf;
+        G_rd_state[t.seq] = ok ? 1 : 2;
+        G_rd_cv.notify_all();
+    }
 }
 
 const char* parse_int(const char* s, int& v) { // 跳过空格读一个非负整数
@@ -340,18 +378,6 @@ void wait_writes() { // 生成线程: 等队列全部写完
 
 // ---------------- 生成线程侧: 拷出 / 加载 ----------------
 
-uint8_t* G_cstage = nullptr; // 加载用的对齐缓冲
-size_t G_cstage_cap = 0;
-
-uint8_t* stage(size_t n) {
-    if (n > G_cstage_cap) {
-        free(G_cstage);
-        G_cstage_cap = std::max(n, (size_t)64 << 20);
-        G_cstage = (uint8_t*)aligned_alloc(AL, al(G_cstage_cap));
-    }
-    return G_cstage;
-}
-
 // 子段 [a, b) 从 GPU 拷出到 buf (布局见文件头注释); 行区间在三个平面里都是连续的
 void gather(int a, int b, uint8_t* buf) {
     size_t m = b - a, o = 0;
@@ -360,11 +386,17 @@ void gather(int a, int b, uint8_t* buf) {
     for (int s = 0; s < C_NIDX; s++, o += m * C_IHD) Cu::d2h(buf + o, G_cidx + ((uint64_t)s * G_cctx + a) * C_IHD, m * C_IHD);
 }
 
-void scatter(int a, int b, const uint8_t* buf) { // gather 的反向 (加载)
-    size_t m = b - a, o = 0;
-    for (int l = 0; l < C_NL; l++, o += m * C_KVD) Cu::h2d(G_ckv + ((uint64_t)l * G_cctx + a) * C_KVD, buf + o, m * C_KVD);
-    for (int l = 0; l < C_NL; l++, o += m * C_SC) Cu::h2d(G_csc + ((uint64_t)l * G_cctx + a) * C_SC, buf + o, m * C_SC);
-    for (int s = 0; s < C_NIDX; s++, o += m * C_IHD) Cu::h2d(G_cidx + ((uint64_t)s * G_cctx + a) * C_IHD, buf + o, m * C_IHD);
+// gather 的反向 (加载): 子段行区间 [t, t+len) 的段内字节范围 [a, b) 上传 GPU, buf 指向该范围的数据; 与各平面块求交 (两侧都连续)
+void scatter_range(int t, int len, size_t a, size_t b, const uint8_t* buf) {
+    size_t o = 0;
+    auto blk = [&](CUdeviceptr base, int i, size_t w) { // 平面第 i 块: 段内字节区间 [o, o + len*w)
+        size_t s = std::max(a, o), e = std::min(b, o + (size_t)len * w);
+        if (s < e) Cu::h2d(base + ((uint64_t)i * G_cctx + t) * w + (s - o), buf + (s - a), e - s);
+        o += (size_t)len * w;
+    };
+    for (int l = 0; l < C_NL; l++) blk(G_ckv, l, C_KVD);
+    for (int l = 0; l < C_NL; l++) blk(G_csc, l, C_SC);
+    for (int s = 0; s < C_NIDX; s++) blk(G_cidx, s, C_IHD);
 }
 
 // 把 [a, b) 按 SUB_TOK 切成若干子段拷出并入队 (追加到 path 的 off 处); segs 记录子段长度; 返回写入的补齐总字节
@@ -391,22 +423,51 @@ uint64_t put_range(const std::string& path, int a, int b, uint64_t& off, std::ve
     return total;
 }
 
-bool load_point(const char* dir, const Meta& m) { // 读 kvcache.bin 各子段上传 GPU; 失败返回 false
+bool load_point(const char* dir, const Meta& m) { // 读 kvcache.bin 上传 GPU: 所有块一次性入队并行读, 本线程按块序边完成边 h2d (读/传流水); 失败返回 false
     char p[2600];
     snprintf(p, sizeof(p), "%s/kvcache.bin", dir);
     int fd = open(p, O_RDONLY | O_DIRECT | O_CLOEXEC);
     if (fd < 0) fd = open(p, O_RDONLY | O_CLOEXEC);
     if (fd < 0) return false;
+    struct Chunk { int t, len; size_t a, b; }; // 消费侧块描述: 所属子段行区间 + 段内字节范围
+    std::vector<Chunk> cks;
+    std::vector<RdTask> ts;
     uint64_t off = 0;
     int t = m.start;
-    bool ok = true;
     for (int len : m.segs) {
         size_t bytes = al((size_t)len * tok_bytes());
-        uint8_t* buf = stage(bytes);
-        if (!(ok = read_all(fd, buf, bytes, off))) break;
-        scatter(t, t + len, buf);
+        for (size_t a = 0; a < bytes; a += RD_CHUNK) { // 子段按 RD_CHUNK 切块 (末块含补齐, scatter_range 求交时自然忽略)
+            size_t b = std::min(a + RD_CHUNK, bytes);
+            cks.push_back({t, len, a, b});
+            ts.push_back({fd, b - a, off + a, cks.size() - 1});
+        }
         t += len;
         off += bytes;
+    }
+    {
+        std::lock_guard<std::mutex> lk(G_rd_mu);
+        G_rd_cons = 0;
+        G_rd_bufs.assign(cks.size(), nullptr);
+        G_rd_state.assign(cks.size(), 0);
+        for (RdTask& x : ts) G_rdq.push_back(x);
+    }
+    G_rd_cv.notify_all();
+    bool ok = true;
+    for (size_t i = 0; i < cks.size(); i++) { // 按块序消费, 后面的块 worker 还在读; 失败后只回收不再上传
+        uint8_t* buf;
+        {
+            std::unique_lock<std::mutex> lk(G_rd_mu);
+            G_rd_cv.wait(lk, [&] { return G_rd_state[i] != 0; });
+            buf = G_rd_bufs[i];
+            ok = ok && G_rd_state[i] == 1;
+        }
+        if (ok) scatter_range(cks[i].t, cks[i].len, cks[i].a, cks[i].b, buf);
+        free(buf); // h2d 对 pageable 源返回时已拷走 (与原 stage 复用同一假设), 可以直接释放
+        {
+            std::lock_guard<std::mutex> lk(G_rd_mu);
+            G_rd_cons = i + 1;
+        }
+        G_rd_cv.notify_all();
     }
     close(fd);
     if (ok) { // mtime 改为现在 (以后的清理按它判断)
@@ -430,6 +491,7 @@ void cache_init(const char* dir, const char* model, CUdeviceptr kv, CUdeviceptr 
     G_cidx = idx;
     G_cctx = ctx;
     G_cw_th = std::thread(writer_loop);
+    for (auto& t : G_rd_th) t = std::thread(reader_loop);
     G_con = true;
     fprintf(stderr, "ℹ️ 前缀缓存目录 %s (模型标识 %s)\n", G_cdir, G_cmodel);
 }
