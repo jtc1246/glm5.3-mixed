@@ -1,6 +1,6 @@
 # GLM-5.3 混合推理 (RTX 6000D + 4x Atlas 300I Duo) 分配与量化方案
 
-2026-11-29 定稿, 2026-12-02 拆分重排 (实现细节见 docs/impl.md, 版本历史/调优记录/设计期预算见 notes/opt_history.md)。基于: 官方权重逐张量统计 (调研期 tensors.json), 买卡前可行性调研 (qwen3.8_27b_reference/notes/bigmoe_research.md), 本机实测。数字由 scripts/alloc_calc.py 计算, 改方案改脚本即可重算。
+2026-11-29 定稿, 2026-12-02 拆分重排 (实现细节见 docs/impl.md, 版本历史/调优记录/设计期预算见 notes/opt_history.md)。基于: 官方权重逐张量统计 (调研期 tensors.json), 买卡前可行性调研 ([qwen3.8_27b_reference/notes/bigmoe_research.md](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/notes/bigmoe_research.md)), 本机实测。数字由 scripts/alloc_calc.py 计算, 改方案改脚本即可重算。
 
 ## 1. 硬件现状 (2026-11-29 全部实测验证)
 

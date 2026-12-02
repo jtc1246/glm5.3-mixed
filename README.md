@@ -2,7 +2,7 @@
 
 GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
 
-当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~31ms/token (33 tok/s)**, 256k 32.3ms, **1M 34.3ms (29 tok/s)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU **W4A8** 两阶段 i8xi8 mmad, 与 decode 量化语义数学恒等) **20k 整段 504 tok/s, 1M 深度 280 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 docs/impl.md, 版本历史见 notes/opt_history.md)。
+当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~31ms/token (33 tok/s)**, 256k 32.3ms, **1M 34.3ms (29 tok/s)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU **W4A8** 两阶段 i8xi8 mmad, 与 decode 量化语义数学恒等) **20k 整段 504 tok/s, 1M 深度 280 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 [docs/impl.md](docs/impl.md), 版本历史见 [notes/opt_history.md](notes/opt_history.md))。
 
 ## 用法
 
@@ -15,8 +15,8 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 ## 目录
 
-- `docs/` — 设计文档: `allocation_and_quant.md` (显存分配与量化方案), `impl.md` (当前引擎实现: decode/prefill 路径、kernel、调度、性能), `local_format.md` (纯二进制权重布局规范)
-- `notes/` — 历史记录: `opt_history.md` (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
+- `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范)
+- `notes/` — 历史记录: [opt_history.md](notes/opt_history.md) (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
 - `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `cu.h` + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
 - `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), test_repack (npu_packed 固化格式校验), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现)
@@ -26,7 +26,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 权重不在本仓库, 默认位于 `/root/local_llm/models/` (所有脚本/工具可用环境变量 `GLM_MODELS` 改权重根目录):
 
-- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 docs/local_format.md): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB) + `npu_packed/` 8 芯 W4A8 包 (378GB)
+- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB) + `npu_packed/` 8 芯 W4A8 包 (378GB)
 - 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
 
 ## 构建
@@ -34,3 +34,8 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 ```bash
 cd src && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++
 ```
+
+## 相关仓库
+
+- [qwen3.8_27b_reference](https://github.com/jtc1246/qwen3.8_27b_reference) — Qwen3.8-27B 自研推理引擎, 本项目的前置: NPU W4A8 kernel/doorbell 同步/gemv/tensor core gemm 等大量移植自该仓库, 其 notes/ 含本项目买卡前的大 MoE 可行性调研
+- [ascend_usage](https://github.com/jtc1246/ascend_usage) — Atlas 300I Duo / Ascend 310P3 的纯 C++ 使用示例 (AscendCL 运行时、ACLNN MatMul、Ascend C 自定义 kernel, 不用 Torch/TorchNPU)
