@@ -412,9 +412,12 @@ __global__ void k_embed(const __half* E, const int* tokp, float* x, int n) { // 
 }
 
 // GPU 侧 doorbell (graph 内的 host 汇合点): 自旋等映射 pinned 的 flag >= *base + off
+// flag 是 host 内存, 每次读一次 PCIe; 两次读之间用 clock 自旋 ~1µs 限制轮询频率, 不睡眠
 __global__ void k_spin_ge(const int* flag, const int* base, int off) {
     int target = *base + off;
-    while (*(volatile const int*)flag < target) __nanosleep(1000);
+    while (*(volatile const int*)flag < target) {
+        for (long long t0 = clock64(); clock64() - t0 < 2000;) {}
+    }
 }
 
 // 写 flag = *base + off (graph 可重放的尾字, base 设备常驻)

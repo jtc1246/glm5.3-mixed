@@ -187,7 +187,7 @@ void load_all(const char* dir) {
     std::atomic<int> rd_done{-1}, pk_done{-1};
     std::thread reader([&] {
         for (int m = 0; m < N_MOE; m++) {
-            while (pk_done.load(std::memory_order_acquire) < m - 2) std::this_thread::yield(); // raw 双缓冲: 等 m-2 层 pack 完才可覆盖
+            while (pk_done.load(std::memory_order_acquire) < m - 2) {} // raw 双缓冲: 等 m-2 层 pack 完才可覆盖
             char p[512];
             snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.bin", dir, m + 3);
             int fd = open(p, O_RDONLY | O_DIRECT); // 绕过 page cache (374GB 流读会反复逐出); 文件/分段大小都是 512 整倍数
@@ -210,7 +210,7 @@ void load_all(const char* dir) {
     });
     std::vector<std::thread> h2d; // 在飞 h2d 线程 (1/4 层块粒度, 与后续 pack 重叠)
     for (int m = 0; m < N_MOE; m++) {
-        while (rd_done.load(std::memory_order_acquire) < m) std::this_thread::yield();
+        while (rd_done.load(std::memory_order_acquire) < m) {}
         for (auto& t2 : h2d) t2.join(); // 等 m-1 层 h2d 完 (m+1 层 pack 复用其 pinned 奇偶)
         h2d.clear();
         const uint8_t* src = raw[m & 1];

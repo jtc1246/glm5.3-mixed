@@ -273,7 +273,7 @@ float G_fb_w[TOPK]; // 回退模式 (GLM_NPU=0) 的 8 个专家权重
 
 // 自旋等层 m 的 gate 分数 -> CPU top8 -> 填驻留专家表 + 置路由旗 -> CPU 预量化 + NPU 发布 (回退模式改为读盘)
 void route_layer(int m) {
-    while (*(volatile int32_t*)(G_scores_h + N_EXP) < G_fbase + m) _mm_pause();
+    while (*(volatile int32_t*)(G_scores_h + N_EXP) < G_fbase + m) {}
     float s[N_EXP];
     int idx[N_EXP];
     for (int i = 0; i < N_EXP; i++) { s[i] = 1.0f / (1.0f + expf(-G_scores_h[i])); idx[i] = i; }
@@ -1081,7 +1081,7 @@ void glm_step(int token, float* out_logits) {
         if (G_prof_on) prof_print();
         G_pos++;
         if (!out_logits) return;
-        while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
+        while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) {}
         memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
         G_stat_src = out_logits;
         G_stat_itemp = G_itemp;
@@ -1112,7 +1112,7 @@ void glm_step(int token, float* out_logits) {
     Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_dyn, G_sstat + 8, G_sstat);
     Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_logits_hd + (uint64_t)VOCAB * 4);
     Cu::launch(F_flag_dev, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_dyn + 8, 99);
-    while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
+    while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) {}
     memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
     G_stat_src = out_logits;
     G_stat_itemp = G_itemp;
