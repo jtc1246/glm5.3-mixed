@@ -1,0 +1,404 @@
+#!/usr/bin/env python3
+# OpenAI 兼容 chat completions 服务: 支持 system / 多轮 / tool 消息、temperature、seed、reasoning_effort / enable_thinking, 其余参数忽略
+# 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
+# 分词全部用自己的 glm_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
+# --cache-dir: 缓存目录 (输出 token 缓存 sqlite; 以后的磁盘前缀缓存也放这里), 不指定则不启用
+import os, sys, json, time, uuid, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
+from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+import glm
+import glm_tok
+
+EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
+SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # GLM 官方 generation_config, 客户端只能覆盖 temperature
+
+G_args = None
+G_lock = threading.Lock() # 整个推理串行
+G_queue_lock = threading.Lock()
+G_waiting = 0
+G_cache_dir = None # 缓存目录 (--cache-dir), None 表示不启用
+G_cache_lock = None # 缓存目录锁文件的 fd, 进程生命周期内一直持有
+G_tokdb = None # 输出 token 缓存 (sqlite3, 在缓存目录里): 文本的 sha256 -> 生成时的 token 序列; 进程内只打开一次, 所有线程共用
+G_tokdb_lock = threading.Lock()
+
+
+class BadRequest(Exception):
+    pass
+
+
+def log(msg):
+    print(f"[{time.strftime('%H:%M:%S')}] {msg}", file=sys.stderr, flush=True)
+
+
+def open_tokdb(d): # 输出 token 缓存: 表里每行是 (文本 utf-8 的 sha256, token 序列每个 3 字节小端), 不存类型 (思考和正文各存一行)
+    global G_tokdb
+    G_tokdb = sqlite3.connect(os.path.join(d, "output_tokens.sqlite3"), check_same_thread=False, isolation_level=None) # autocommit, 各线程用 G_tokdb_lock 串行
+    G_tokdb.execute("CREATE TABLE IF NOT EXISTS output_tokens (key BLOB PRIMARY KEY, tokens BLOB NOT NULL) WITHOUT ROWID")
+
+
+def tokdb_get(text): # 查到返回 token 列表, 否则 None; 没启用缓存时总是 None
+    if G_tokdb is None:
+        return None
+    with G_tokdb_lock:
+        r = G_tokdb.execute("SELECT tokens FROM output_tokens WHERE key = ?", (hashlib.sha256(text.encode("utf-8")).digest(),)).fetchone()
+    return None if r is None else [int.from_bytes(r[0][i:i + 3], "little") for i in range(0, len(r[0]), 3)]
+
+
+def tokdb_put(text, ids): # 已有同样的文本就覆盖
+    with G_tokdb_lock:
+        G_tokdb.execute("INSERT OR REPLACE INTO output_tokens (key, tokens) VALUES (?, ?)", (hashlib.sha256(text.encode("utf-8")).digest(), b"".join(t.to_bytes(3, "little") for t in ids)))
+
+
+def save_output(dec): # 生成结束 (含客户端断开) 时把这次的输出存进输出 token 缓存: 开 thinking 时思考和正文各一行, 否则只有正文
+    if G_tokdb is None:
+        return
+    if dec.thinking:
+        tokdb_put(dec.reasoning, dec.ids["reasoning_content"])
+    tokdb_put(dec.content, dec.ids["content"])
+
+
+def render_content(content): # 返回片段列表, ("u", 字符串) 是正文; 只支持文本 (本引擎没有多模态输入)
+    if isinstance(content, str):
+        return [("u", content)]
+    if content is None:
+        return []
+    if isinstance(content, list):
+        parts = []
+        for it in content:
+            if it.get("type") != "text" or not isinstance(it.get("text"), str):
+                raise BadRequest(f"不支持的 content 类型: {it.get('type')} (本模型只有文本输入)")
+            parts.append(("u", it["text"]))
+        return parts
+    raise BadRequest("Unexpected content type.")
+
+
+def build_tokens(msgs, enable_thinking, effort): # 按 chat_template.jinja 的结构 (不含 tools 定义) 直接拼 token, 但 assistant 历史不做模板的 strip, 按生成提示 + 模型原样生成的内容还原
+    # 正文只用 glm_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列
+    C = glm_tok.CTL
+    seq = [C["[gMASK]"], C["<sop>"], C["<|system|>"], f"Reasoning Effort: {effort.capitalize()}"] # 序列最开头的系统信息, 改 effort 整个前缀都变
+    for i, m in enumerate(msgs):
+        c = render_content(m["content"])
+        if m["role"] == "system":
+            seq += [C["<|system|>"]] + c
+        elif m["role"] == "user":
+            seq += [C["<|user|>"]] + c
+        elif m["role"] == "assistant": # 还原成当时的生成提示 + 模型原样生成的内容 (本服务返回的 reasoning_content / content 都是原样的)
+            rc = m.get("reasoning_content")
+            if isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次
+                seq += [C["<|assistant|>"], C["<think>"], ("u", rc), C["</think>"]] + c
+            else: # 没有 reasoning_content 字段: 不开 thinking 的轮次, 生成提示是 <think></think>
+                seq += [C["<|assistant|>"], C["<think>"], C["</think>"]] + c
+        elif m["role"] == "tool":
+            if not i or msgs[i - 1]["role"] != "tool": # 连续 tool 消息共用一个 <|observation|>
+                seq += [C["<|observation|>"]]
+            seq += [C["<tool_response>"]] + c + [C["</tool_response>"]]
+        else:
+            raise BadRequest("Unexpected message role.")
+    seq += [C["<|assistant|>"], C["<think>"]] + ([] if enable_thinking else [C["</think>"]]) # 生成提示; 不开 thinking 时直接闭合 (同模板历史里的非思考轮次)
+    ids, buf = [], []
+    for x in seq + [None]:
+        if isinstance(x, str):
+            buf.append(x)
+            continue
+        if isinstance(x, tuple): # 正文: 输出 token 缓存里有就用存下的 token 序列 (之前的文本先单独分词); 没有就和两边的结构文本一起整段分词
+            hit = tokdb_get(x[1])
+            if hit is None:
+                buf.append(x[1])
+                continue
+            ids += glm_tok.encode("".join(buf)) + hit
+            buf = []
+            continue
+        ids += glm_tok.encode("".join(buf)) # 两个控制 token 之间的文本整段分词 (与官方在 added token 处切开后各段分词相同)
+        buf = []
+        if x is None:
+            break
+        ids.append(x)
+    return ids
+
+
+def convert_messages(messages): # OpenAI 格式 -> 模板格式
+    out = []
+    for m in messages:
+        role = "system" if m.get("role") == "developer" else m.get("role")
+        msg = {"role": role, "content": m.get("content")}
+        if isinstance(m.get("reasoning_content"), str):
+            msg["reasoning_content"] = m["reasoning_content"]
+        out.append(msg)
+    return out
+
+
+def lock_holder(path): # 从 /proc/locks 按 inode 找持有 flock 的进程, 返回 "pid N, 命令 ..." 或找不到的说明
+    st = os.stat(path)
+    dev = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+    pids = [l.split()[4] for l in open("/proc/locks") if " FLOCK " in l and l.split()[5] == dev] # 格式: 序号: FLOCK ADVISORY WRITE pid 主:次:inode 起 止
+    if not pids:
+        return "在 /proc/locks 里找不到持有者"
+    out = []
+    for pid in pids:
+        try:
+            cmd = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\0")
+            out.append(f"pid {pid}, 命令 {shlex.join(x.decode(errors='replace') for x in cmd if x)}")
+        except OSError:
+            out.append(f"pid {pid} (找不到该进程, 可能在其他 pid 命名空间)")
+    return "; ".join(out)
+
+
+def open_cache_dir(d): # 缓存目录: 必须是 (不存在且上级存在) / 空目录 / 有 cache.lock (空文件, 只用来 flock) 的目录之一, 否则退出; 加文件锁, 已被占用时打印占用者并退出
+    global G_cache_lock
+    d = os.path.abspath(d)
+    lock = os.path.join(d, "cache.lock")
+    if not os.path.exists(d):
+        if not os.path.isdir(os.path.dirname(d)):
+            log(f"❌ 缓存目录 {d} 的上级目录不存在")
+            os._exit(1)
+        os.mkdir(d)
+    elif not os.path.isdir(d) or (os.listdir(d) and not os.path.isfile(lock)):
+        log(f"❌ 缓存目录 {d} 不是空目录, 也没有 cache.lock, 不是本程序的缓存目录, 拒绝使用")
+        os._exit(1)
+    fd = os.open(lock, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        log(f"❌ 缓存目录 {d} 已被其他进程占用: {lock_holder(lock)}")
+        os._exit(1)
+    G_cache_lock = fd
+    shutil.rmtree(os.path.join(d, "tmp"), ignore_errors=True) # 上次进程没写完的临时文件
+    os.mkdir(os.path.join(d, "tmp"))
+    return d
+
+
+def thinking_options(body): # 返回 (enable_thinking, reasoning_effort); effort 进序列最开头的系统信息, 与是否 thinking 无关
+    ctk = body.get("chat_template_kwargs") or {}
+    enable = body.get("enable_thinking", ctk.get("enable_thinking", True))
+    effort = body.get("reasoning_effort", ctk.get("reasoning_effort"))
+    if effort in ("none", "minimal"): # OpenAI 的关思考取值 -> 不开 thinking, effort 用默认
+        enable, effort = False, None
+    if effort is not None and effort not in EFFORTS:
+        raise BadRequest(f"不支持的 reasoning_effort: {effort}, 支持 {list(EFFORTS)} (以及 none / minimal 表示关闭思考)")
+    if not isinstance(enable, bool):
+        raise BadRequest("enable_thinking 必须是 true / false")
+    return enable, (effort if effort is not None else "max") # 模板默认 max
+
+
+def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise BadRequest("messages 不能为空")
+    msgs = convert_messages(messages)
+    enable_thinking, effort = thinking_options(body)
+    ids = build_tokens(msgs, enable_thinking, effort)
+    temp = body.get("temperature")
+    sp = dict(SAMPLING)
+    if temp is not None:
+        if not isinstance(temp, (int, float)) or temp < 0:
+            raise BadRequest("temperature 必须是非负数")
+        sp["temperature"] = float(temp)
+    seed = body.get("seed")
+    if seed is not None and not isinstance(seed, int):
+        raise BadRequest("seed 必须是整数")
+    if body.get("sampler_cpp") is not None or body.get("sampler_data") is not None:
+        raise BadRequest("自定义采样 (sampler_cpp) 暂未支持")
+    so = body.get("stream_options")
+    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed,
+            "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
+
+
+def make_usage(p, n_out): # OpenAI 格式的 usage; 缓存统计字段先保留 (磁盘前缀缓存还没做, 都是 0)
+    n_in = len(p["ids"])
+    return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out,
+            "prompt_tokens_details": {"cached_tokens": 0, "uncached_tokens": n_in}}
+
+
+def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行
+    if len(p["ids"]) >= glm.ctx():
+        raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
+    glm.reset()
+    glm.seed(p["seed"] if p["seed"] is not None else random.getrandbits(63))
+    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], **p["sampling"])
+
+
+class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇到 </think> 切换到正文; 文本原样, 不去掉任何字符
+    def __init__(self, thinking):
+        self.thinking = thinking
+        self.in_reasoning = thinking
+        self.dec = codecs.getincrementaldecoder("utf-8")(errors="replace") # 多字节字符不完整时暂缓, 非法字节换成 U+FFFD (与 HF 解码相同)
+        self.reasoning = ""
+        self.content = ""
+        self.ids = {"reasoning_content": [], "content": []} # 每个字段生成的 token (不含划分两段的 </think> 和停止 token), 存进输出 token 缓存
+
+    def add(self, field, new):
+        if field == "reasoning_content":
+            self.reasoning += new
+        else:
+            self.content += new
+        return field, new
+
+    def push(self, tok): # 返回 (字段名, 新增文本): 每个 token 都返回一次, 没有新增文本 (</think>、停止 token、字符还不完整) 时是空串
+        field = "reasoning_content" if self.in_reasoning else "content"
+        if tok in glm.EOS_IDS or (self.in_reasoning and tok == glm.THINK_END): # 停止 token / </think> 本身不进文本, 之前还不完整的字节吐出来 (U+FFFD), 不丢
+            new = self.dec.decode(b"", final=True)
+            self.dec.reset()
+            self.in_reasoning = self.in_reasoning and tok != glm.THINK_END
+            return self.add(field, new)
+        self.ids[field].append(tok)
+        return self.add(field, self.dec.decode(glm_tok.token_bytes(tok)))
+
+    def finish(self): # 输出没有以停止 token 结束 (长度上限) 时, 剩下不完整的字节; 返回 (字段名, 文本)
+        return self.add("reasoning_content" if self.in_reasoning else "content", self.dec.decode(b"", final=True))
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, code, obj):
+        data = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def send_error_json(self, code, msg):
+        self.send_json(code, {"error": {"message": msg, "type": "invalid_request_error" if code == 400 else "server_error"}})
+
+    def do_GET(self):
+        if self.path.rstrip("/") in ("/v1/models", "/models"):
+            self.send_json(200, {"object": "list", "data": [{"id": G_args.model_name, "object": "model", "created": int(time.time()), "owned_by": "local"}]})
+            return
+        if self.path.rstrip("/") == "/health":
+            self.send_json(200, {"status": "ok"})
+            return
+        self.send_error_json(404, f"未知路径 {self.path}")
+
+    def do_POST(self):
+        global G_waiting
+        if self.path.rstrip("/") not in ("/v1/chat/completions", "/chat/completions"):
+            self.send_error_json(404, f"未知路径 {self.path}")
+            return
+        try:
+            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+            p = build_prompt(body)
+        except (BadRequest, json.JSONDecodeError) as e:
+            self.send_error_json(400, str(e))
+            return
+        except Exception as e:
+            log(f"❌ 预处理失败: {e!r}")
+            self.send_error_json(400, f"请求处理失败: {e}")
+            return
+        stream = bool(body.get("stream"))
+        rid = f"chatcmpl-{uuid.uuid4().hex}"
+        p["rid"] = rid[-8:]
+        with G_queue_lock:
+            G_waiting += 1
+            ahead = G_waiting - 1
+        if ahead > 0:
+            log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
+        if stream: # 先回响应头, 客户端排队期间也不会超时报错
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+        try:
+            with G_lock:
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}, effort={p['effort']}, {p['sampling']}, seed={p['seed']}")
+                if stream:
+                    self.handle_stream(p, rid)
+                else:
+                    self.handle_normal(p, rid)
+        except BadRequest as e:
+            if stream:
+                self.write_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
+            else:
+                self.send_error_json(400, str(e))
+        except (BrokenPipeError, ConnectionResetError):
+            log(f"⚠️ {rid[-8:]} 客户端断开, 停止生成")
+        except Exception as e:
+            log(f"❌ {rid[-8:]} 推理失败: {e!r}")
+            if not stream:
+                self.send_error_json(500, f"推理失败: {e}")
+        finally:
+            with G_queue_lock:
+                G_waiting -= 1
+
+    def write_sse(self, obj):
+        self.wfile.write(b"data: " + json.dumps(obj, ensure_ascii=False).encode() + b"\n\n")
+        self.wfile.flush()
+
+    def handle_normal(self, p, rid):
+        dec = Decoder(p["thinking"])
+        n_out, last = 0, None
+        for tok in generate_tokens(p):
+            n_out += 1
+            last = tok
+            dec.push(tok)
+        dec.finish()
+        save_output(dec)
+        msg = {"role": "assistant", "content": dec.content}
+        if p["thinking"]:
+            msg["reasoning_content"] = dec.reasoning
+        self.send_json(200, {
+            "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
+            "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}],
+            "usage": make_usage(p, n_out),
+        })
+
+    def handle_stream(self, p, rid):
+        base = {"id": rid, "object": "chat.completion.chunk", "created": int(time.time()), "model": G_args.model_name}
+        self.write_sse({**base, "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": None}]})
+        dec = Decoder(p["thinking"])
+        last, n_out = None, 0
+        gen = generate_tokens(p)
+        try:
+            for tok in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
+                last = tok
+                n_out += 1
+                field, new = dec.push(tok)
+                self.write_sse({**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]})
+        finally:
+            gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
+            field, rest = dec.finish()
+            save_output(dec) # 客户端断开时也存 (客户端可能保留了已收到的部分)
+        fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
+        if p["include_usage"]: # OpenAI: stream_options.include_usage 时在 [DONE] 前单独发一个 choices 为空、带 usage 的 chunk
+            self.write_sse(fin)
+            self.write_sse({**base, "choices": [], "usage": make_usage(p, n_out)})
+        else: # 没要求时附在最后一个 chunk 上 (不会让只读 choices[0] 的客户端出错)
+            self.write_sse({**fin, "usage": make_usage(p, n_out)})
+        self.wfile.write(b"data: [DONE]\n\n")
+        self.wfile.flush()
+
+
+def main():
+    global G_args, G_cache_dir
+    models = os.environ.get("GLM_MODELS", "/root/local_llm/models") # 权重根目录 (环境变量可覆盖)
+    p = argparse.ArgumentParser(description="GLM-5.3 OpenAI 兼容服务 (NPU+CUDA 混合推理引擎)")
+    p.add_argument("--model-dir", default=f"{models}/glm53_local", help="引擎权重目录 (glm53_local)")
+    p.add_argument("--tokenizer", default=f"{models}/glm53_pollard_gptq/tokenizer.json", help="tokenizer.json 路径")
+    p.add_argument("--host", default="0.0.0.0")
+    p.add_argument("--port", type=int, default=8000, help="0 表示由系统自动分配, 实际端口见启动完成的日志")
+    p.add_argument("--gpu", type=int, default=0, help="CUDA GPU 编号")
+    p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认用引擎默认值 (GLM_CTX 环境变量, 1048576)")
+    p.add_argument("--model-name", default="glm-5.3", help="对外返回的模型名; 请求里的 model 不校验")
+    p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite); 磁盘前缀缓存以后也放这里")
+    G_args = p.parse_args()
+    if G_args.ctx is not None:
+        os.environ["GLM_CTX"] = str(G_args.ctx)
+    t0 = time.time()
+    if G_args.cache_dir is not None:
+        G_cache_dir = open_cache_dir(G_args.cache_dir)
+        open_tokdb(G_cache_dir)
+        log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存已启用)")
+    glm_tok.load(G_args.tokenizer)
+    glm.load(G_args.model_dir, G_args.gpu)
+    server = ThreadingHTTPServer((G_args.host, G_args.port), Handler)
+    server.daemon_threads = True
+    log(f"✅ 全部加载完成 ({time.time() - t0:.1f}s), 模型 {G_args.model_name}, 上下文 {glm.ctx()}, 服务已启动 http://{G_args.host}:{server.server_address[1]}/v1")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        log("⚠️ 收到中断, 退出")
+        os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

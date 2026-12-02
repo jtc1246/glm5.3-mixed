@@ -6,16 +6,25 @@ GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专�
 
 ## 用法
 
+OpenAI 兼容服务 (推荐, 详见 [docs/server.md](docs/server.md)):
+
+```bash
+./start.sh --port 8000 --cache-dir /path/to/cache   # 自动 source CANN 环境; --cache-dir 可选 (输出 token 缓存)
+curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user", "content": "你好"}]}'
+```
+
+命令行单次问答:
+
 ```bash
 source $CANN_HOME/set_env.sh   # 必须, 否则 dlopen libacl_rt.so 失败
 python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|max] [--temp 0.7] [--raw]
 ```
 
-环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2` 输出每 token 相位分解。
+环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2` 输出每 token 相位分解; `GLM_CTX` 改 KV 容量 (默认 1048576)。
 
 ## 目录
 
-- `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范)
+- `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范), [server.md](docs/server.md) (OpenAI 兼容服务: API、自实现 tokenizer、token 拼接规则、缓存)
 - `notes/` — 历史记录: [opt_history.md](notes/opt_history.md) (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
 - `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度 + 加载期专家 repack) + `cu.h`; `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器

@@ -100,6 +100,16 @@ CUfunction F_spin, F_flag_dev, F_res_gu, F_res_siluq, F_res_down;
 vector<float> G_bias; // e_score_correction_bias, host [75][256]
 vector<int> G_expfd; // 75 个专家文件 fd
 int G_pos = 0;
+uint64_t G_rng = 0x853c49e6748fea9bULL; // 采样 RNG (splitmix64, 与 qwen 相同)
+vector<float> G_swork; // 采样工作区 (logits 副本)
+vector<int> G_sidx;
+vector<uint8_t> G_sseen;
+uint64_t rng_next() { // splitmix64
+    uint64_t z = (G_rng += 0x9e3779b97f4a7c15ULL);
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
 double now_s();
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route 2 发布 3 GPU专家/共享 4 等NPU 5 归约 6 dense 7 lm_head
 bool G_prof_on = false;
@@ -1030,6 +1040,73 @@ void glm_step(int token, float* out_logits) {
     while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
     memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
 }
+
+// 采样: 可采样集合 = 普通文本 [0, 154820); 思考中 (think_ok) 加 </think> (思考中不能直接结束), 否则加三个结束 token (<|endoftext|> <|user|> <|observation|>)
+// 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p (保留首次达到的那个) -> min_p (相对最大概率), 归一化后采样
+int glm_sample(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
+    const int N_TEXT = 154820, THINK_END = 154842;
+    if (G_swork.empty()) {
+        G_swork.resize(VOCAB);
+        G_sidx.resize(VOCAB);
+        G_sseen.assign(VOCAB, 0);
+    }
+    float* l = G_swork.data();
+    memcpy(l, logits, (uint64_t)VOCAB * sizeof(float));
+    if (presence_penalty != 0 && hist) { // 出现过的 token 一次性减 presence_penalty
+        for (int i = 0; i < n_hist; i++) {
+            int t = hist[i];
+            if (t < 0 || t >= VOCAB || G_sseen[t]) continue;
+            G_sseen[t] = 1;
+            l[t] -= presence_penalty;
+        }
+        for (int i = 0; i < n_hist; i++)
+            if (hist[i] >= 0 && hist[i] < VOCAB) G_sseen[hist[i]] = 0;
+    }
+    int* idx = G_sidx.data();
+    int m = 0;
+    for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
+    if (think_ok) idx[m++] = THINK_END;
+    else {
+        idx[m++] = 154820;
+        idx[m++] = 154827;
+        idx[m++] = 154829;
+    }
+    if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 贪心, 相同取 id 小的
+    int n = (top_k > 0 && top_k < m) ? top_k : m;
+    auto cmp = [&](int a, int b) { return l[a] > l[b]; };
+    if (n < m) std::nth_element(idx, idx + n, idx + m, cmp);
+    std::sort(idx, idx + n, cmp);
+    vector<double> p(n);
+    double sum = 0;
+    for (int i = 0; i < n; i++) {
+        p[i] = std::exp((double)(l[idx[i]] - l[idx[0]]) / temperature);
+        sum += p[i];
+    }
+    int keep = n;
+    if (top_p < 1.0f) { // 降序累计, 保留首次达到 top_p 的最小前缀 (越过边界的那个也保留)
+        double cum = 0;
+        for (int i = 0; i < n; i++) {
+            cum += p[i] / sum;
+            if (cum >= top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    if (min_p > 0) // 概率降序排列下, 低于 min_p * 最大概率的是一段后缀; 至少留 1 个
+        while (keep > 1 && p[keep - 1] < min_p * p[0]) keep--;
+    double tot = 0;
+    for (int i = 0; i < keep; i++) tot += p[i];
+    double r = (rng_next() >> 11) * 0x1p-53 * tot; // [0, tot) 均匀
+    for (int i = 0; i < keep; i++) {
+        r -= p[i];
+        if (r <= 0) return idx[i];
+    }
+    return idx[keep - 1];
+}
+
+void glm_seed(uint64_t seed) { G_rng = seed; }
+int glm_ctx() { return G_ctx; }
 
 void glm_dbg_lmq8(uint64_t off, uint64_t n, uint8_t* out) { // 回读 lm_head Q8_0 字节 (验证布局/语义用)
     Cu::use();
