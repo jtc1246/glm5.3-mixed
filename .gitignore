@@ -3,3 +3,5 @@ __pycache__/
 *.log
 logs/
 vendor/llama.cpp/
+tests/down_compact_experiment.patch
+tests/pf_down_ref.f32
