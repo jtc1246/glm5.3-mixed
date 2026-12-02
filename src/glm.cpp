@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
+#include <mutex>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -101,15 +103,35 @@ vector<float> G_bias; // e_score_correction_bias, host [75][256]
 vector<int> G_expfd; // 75 个专家文件 fd
 int G_pos = 0;
 uint64_t G_rng = 0x853c49e6748fea9bULL; // 采样 RNG (splitmix64, 与 qwen 相同)
-vector<float> G_swork; // 采样工作区 (logits 副本)
+vector<float> G_swork; // 采样工作区 (logits 副本), 以下都是一次性分配
 vector<int> G_sidx;
 vector<uint8_t> G_sseen;
+vector<double> G_sprob; // 按 token id 存的未归一化概率
+vector<int> G_scand; // 快路径候选 / 扫描缓冲
+vector<double> G_spfx; // 抽样前缀和
+const float* G_stat_src = nullptr; // 最近一次 glm_step/glm_prefill 写出 logits 的缓冲 (GPU 统计量 mx/S 对应它)
+float G_stat_itemp = 1.0f; // 该统计量用的 1/temperature
+float G_itemp = 1.0f; // 当前生成的 1/temperature (glm_generate 设置, 经 G_dyn[3] 给 k_lstat2)
+CUdeviceptr G_sstat = 0; // 统计量设备暂存: [0,8) S double, [8,12) mx float, [16,528) 分块 max
+CUfunction F_lstat1, F_lstat2, F_lstat_wb;
 uint64_t rng_next() { // splitmix64
     uint64_t z = (G_rng += 0x9e3779b97f4a7c15ULL);
     z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
     z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
     return z ^ (z >> 31);
 }
+std::thread G_gen_th; // 引擎模式常驻生成线程 (首次 glm_generate 启动, 之后一直循环等任务)
+std::mutex G_gq_mu;
+std::condition_variable G_gq_cv;
+vector<int> G_gq; // 生成 token 队列 (单调追加, G_gq_rd 是读指针, 每次生成开始时清空; 容量 init 时按 G_ctx 预留)
+size_t G_gq_rd = 0;
+bool G_gen_done = true;
+bool G_gen_job = false; // 有待运行的生成任务 (参数在下面的 G_ga / G_gen_toks)
+std::atomic<int> G_gen_cancel{0};
+struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, max_new; } G_ga;
+vector<int> G_gen_toks; // 本次生成的 prompt (容量 init 时预留)
+vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
+vector<float> G_gen_lg; // 生成线程的 logits 缓冲
 double now_s();
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route 2 发布 3 GPU专家/共享 4 等NPU 5 归约 6 dense 7 lm_head
 bool G_prof_on = false;
@@ -417,6 +439,9 @@ void enqueue_token(bool logits) { // 整 token 纯 GPU 发射序列 (捕获成 C
     Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, G_red_d, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
     Cu::launch(F_copyf, 48, 1, 256, G_logits_hd, G_logits, VOCAB);
+    Cu::launch(F_lstat1, 128, 1, 256, G_logits, G_sstat + 16, G_sstat); // 文本段 max + sum exp 统计, 随尾字一起到 host (采样快路径)
+    Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_dyn, G_sstat + 8, G_sstat);
+    Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_logits_hd + (uint64_t)VOCAB * 4);
     Cu::launch(F_flag_dev, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_dyn + 8, 99);
 }
 
@@ -771,6 +796,9 @@ void glm_init(const char* dir, int gpu) {
     F_gemv_q8_0 = Cu::func("k_gemv2_q8");
     F_repack_q8 = Cu::func("k_repack_q8");
     F_dq_kvb_t = Cu::func("k_dq_kvb_t");
+    F_lstat1 = Cu::func("k_lstat1");
+    F_lstat2 = Cu::func("k_lstat2");
+    F_lstat_wb = Cu::func("k_lstat_wb");
     double t0 = now_s();
     G_embed = load_bin("cuda/embed.fp16.bin", (uint64_t)VOCAB * D * 2);
     { // lm_head 加载时转 ggml Q8_0 (磁盘仍 fp16 不动, 每 token 读数 1.90 -> 1.01GB), 再行内重排成 272B 组布局
@@ -797,6 +825,17 @@ void glm_init(const char* dir, int gpu) {
     if (getenv("GLM_CTX")) G_ctx = atoi(getenv("GLM_CTX"));
     if (G_ctx < 4096) G_ctx = 4096;
     fprintf(stderr, "ℹ️ KV 容量 %d tokens (Q8_0 KV %.1fGB + indexer fp8 %.1fGB)\n", G_ctx, (uint64_t)N_LAYER * G_ctx * (KV_DIM + (KV_DIM / 32) * 2) / 1e9, (uint64_t)N_IDX * G_ctx * IDX_HD / 1e9);
+    G_gen_toks.reserve(G_ctx); // 生成期全部 host 缓冲在这里一次分配好, 运行时无分配
+    G_gen_out.reserve(G_ctx);
+    G_gq.reserve(G_ctx);
+    G_gen_lg.resize(VOCAB);
+    G_swork.resize(VOCAB);
+    G_sidx.resize(VOCAB);
+    G_sseen.assign(VOCAB, 0);
+    G_sprob.resize(VOCAB);
+    G_scand.resize(VOCAB);
+    G_spfx.resize(VOCAB);
+    G_sstat = Cu::alloc(528);
     G_cache = Cu::alloc((uint64_t)N_LAYER * G_ctx * KV_DIM); // Q8_0 量化值 (1B/维)
     G_cscale = Cu::alloc((uint64_t)N_LAYER * G_ctx * (KV_DIM / 32) * 2); // Q8_0 块 scale (fp16, 18 块/行)
     for (int L = 0; L < N_LAYER; L++) G_idx_own[L] = L < 3 ? L : (L >= 6 && (L - 6) % 4 == 0 ? 3 + (L - 6) / 4 : -1); // indexer 层: 0,1,2,6,10,...,74
@@ -962,6 +1001,7 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
     static int pipe_on = [] { const char* e = getenv("GLM_PF_PIPE"); return e ? atoi(e) : 1; }(); // 跨 chunk 错层流水开关 (=0 串行对拍)
     bool pipe = pipe_on && G_prof_lv < 2; // 详细 prof 逐相位同步, 流水下无意义, 退化串行
     for (int c0 = 0; c0 < n;) {
+        if (G_gen_cancel.load()) return; // 引擎模式取消 (chunk 间检查); 不算 logits 直接返回
         int T1 = n - c0 < chk ? n - c0 : chk;
         int T2 = pipe ? (n - c0 - T1 < chk ? n - c0 - T1 : chk) : 0;
         prefill_pair(toks + c0, T1, T2 ? toks + c0 + T1 : nullptr, T2);
@@ -990,7 +1030,13 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
     CUdeviceptr model_norm = G_norms + (uint64_t)NORM_F * 4 * N_LAYER;
     Cu::launch(F_add_norm, 1, 1, 1024, P_x[lastbi] + (uint64_t)(lastT - 1) * D * 4, (CUdeviceptr)0, (CUdeviceptr)0, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
+    Cu::h2d(G_dyn + 12, &G_itemp, 4); // 1/temperature 给 k_lstat2
+    Cu::launch(F_lstat1, 128, 1, 256, G_logits, G_sstat + 16, G_sstat); // 统计写 pinned 尾区 (d2h 同步隐含完成)
+    Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_dyn, G_sstat + 8, G_sstat);
+    Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_logits_hd + (uint64_t)VOCAB * 4);
     Cu::d2h(out_logits, G_logits, (uint64_t)VOCAB * 4);
+    G_stat_src = out_logits;
+    G_stat_itemp = G_itemp;
 }
 
 // 前进一个 token; out_logits 非空时计算并返回 logits (VOCAB 个 f32), 空则跳过 lm_head (prompt 预填充用)
@@ -1001,7 +1047,8 @@ void glm_step(int token, float* out_logits) {
     G_dyn_h[0] = token;
     G_dyn_h[1] = G_pos;
     G_dyn_h[2] = G_fbase;
-    Cu::h2d(G_dyn, G_dyn_h, 12); // 动态量一次上传 (流序在本 token 所有 kernel 之前)
+    memcpy(&G_dyn_h[3], &G_itemp, 4); // 1/temperature 给 k_lstat2
+    Cu::h2d(G_dyn, G_dyn_h, 16); // 动态量一次上传 (流序在本 token 所有 kernel 之前)
     G_dsa_seg = G_pos >= TOPSEL; // n_tok > 2048 才需要打分+topk (直通路径用; graph 按此选变体)
     int n_moe = G_max_layers > N_DENSE ? G_max_layers - N_DENSE : 0;
     if (Npu::G_npu_on) Npu::start_token(n_moe);
@@ -1013,6 +1060,8 @@ void glm_step(int token, float* out_logits) {
         if (!out_logits) return;
         while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
         memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
+        G_stat_src = out_logits;
+        G_stat_itemp = G_itemp;
         return;
     }
     Cu::launch(F_embed, 48, 1, 256, G_embed, G_dyn, G_x, D);
@@ -1036,20 +1085,117 @@ void glm_step(int token, float* out_logits) {
     Cu::launch(F_add_norm, 1, 1, 1024, G_x, pending, pending_red, model_norm, G_xh, (CUdeviceptr)0, D, EPS_LN);
     Cu::launch(F_gemv_q8_0, (VOCAB + 1) / 2, 1, 64, G_lmq8, (uint64_t)(D / 32) * 34, D, VOCAB, G_xh, G_logits);
     Cu::launch(F_copyf, 48, 1, 256, G_logits_hd, G_logits, VOCAB); // 合并写映射 pinned + 尾字自旋 (无同步 d2h)
+    Cu::launch(F_lstat1, 128, 1, 256, G_logits, G_sstat + 16, G_sstat); // 统计, 同 enqueue_token
+    Cu::launch(F_lstat2, 128, 1, 256, G_logits, G_sstat + 16, G_dyn, G_sstat + 8, G_sstat);
+    Cu::launch(F_lstat_wb, 1, 1, 1, G_sstat + 8, G_sstat, G_logits_hd + (uint64_t)VOCAB * 4);
     Cu::launch(F_flag_dev, 1, 1, 1, G_logits_hd + (uint64_t)VOCAB * 4, G_dyn + 8, 99);
     while (*(volatile int32_t*)(G_logits_h + VOCAB) < G_fbase + 99) _mm_pause();
     memcpy(out_logits, G_logits_h, (uint64_t)VOCAB * 4);
+    G_stat_src = out_logits;
+    G_stat_itemp = G_itemp;
+}
+
+// 降序候选上完成 top_p / min_p / 抽样: 保留首次累计达到 top_p 的最小前缀 (越过边界的那个也保留),
+// min_p 截掉 < min_p * 最大概率的后缀 (至少留 1 个), 然后前缀和 + 总量内随机数 + 二分查找
+int pick_sorted(const int* cand, int n, const double* e, double norm, float top_p, float min_p) {
+    int keep = n;
+    if (top_p < 1.0f) {
+        double cum = 0;
+        for (int i = 0; i < n; i++) {
+            cum += e[cand[i]] / norm;
+            if (cum >= top_p) {
+                keep = i + 1;
+                break;
+            }
+        }
+    }
+    if (min_p > 0)
+        while (keep > 1 && e[cand[keep - 1]] < min_p * e[cand[0]]) keep--;
+    double* ps = G_spfx.data();
+    double acc = 0;
+    for (int i = 0; i < keep; i++) {
+        acc += e[cand[i]];
+        ps[i] = acc;
+    }
+    double r = (rng_next() >> 11) * 0x1p-53 * acc; // [0, acc) 均匀
+    int k = (int)(std::upper_bound(ps, ps + keep, r) - ps);
+    return cand[k < keep ? k : keep - 1];
 }
 
 // 采样: 可采样集合 = 普通文本 [0, 154820); 思考中 (think_ok) 加 </think> (思考中不能直接结束), 否则加三个结束 token (<|endoftext|> <|user|> <|observation|>)
-// 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p (保留首次达到的那个) -> min_p (相对最大概率), 归一化后采样
+// 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p -> min_p, 归一化后抽样
+// 快路径 (引擎刚算完的 logits + 默认参数形态): GPU 已在 graph 里算好文本段 max 和 exp 总和 (k_lstat*), host 只扫一遍维护 top-64 候选 (阈值过滤 + 延迟压缩, 实测 ~0.1ms);
+// 候选质量 >= top_p * 总量时 top_p 边界必在候选内 (实测恒成立), 结果与全量路径一致; 不成立或非默认参数形态走全量路径
 int glm_sample(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
-    const int N_TEXT = 154820, THINK_END = 154842;
+    const int N_TEXT = 154820, THINK_END = 154842, TOPC = 64, CBUF = 4096;
+    int spec[3], ns = 0; // 允许的非文本 token
+    if (think_ok) spec[ns++] = THINK_END;
+    else {
+        spec[ns++] = 154820;
+        spec[ns++] = 154827;
+        spec[ns++] = 154829;
+    }
     if (G_swork.empty()) {
         G_swork.resize(VOCAB);
         G_sidx.resize(VOCAB);
         G_sseen.assign(VOCAB, 0);
+        G_sprob.resize(VOCAB);
+        G_scand.resize(VOCAB);
+        G_spfx.resize(VOCAB);
     }
+    if (temperature <= 0 && presence_penalty == 0) { // 贪心 (并列取 id 小的)
+        int best = 0;
+        for (int i = 1; i < N_TEXT; i++)
+            if (logits[i] > logits[best]) best = i;
+        for (int j = 0; j < ns; j++)
+            if (logits[spec[j]] > logits[best]) best = spec[j];
+        return best;
+    }
+    double* e = G_sprob.data();
+    int* cand = G_scand.data();
+    if (logits == G_stat_src && temperature > 0 && 1.0f / temperature == G_stat_itemp && presence_penalty == 0 && top_p < 1.0f && top_k <= TOPC) { // itemp 算式与 glm_generate 完全一致, 否则比不中
+        double itemp = 1.0 / temperature;
+        float mxt = G_logits_h[VOCAB + 2]; // GPU 统计量 (k_lstat_wb 写的 pinned 尾区)
+        double St;
+        memcpy(&St, G_logits_h + VOCAB + 4, 8);
+        float mx = mxt;
+        for (int j = 0; j < ns; j++)
+            if (logits[spec[j]] > mx) mx = logits[spec[j]];
+        int nb = 0;
+        float thr = -1e30f;
+        for (int i = 0; i < N_TEXT; i++) { // top-64 扫描: 比当前第 64 名大才收集, 攒满 CBUF 压缩一次
+            if (logits[i] <= thr) continue;
+            cand[nb++] = i;
+            if (nb < CBUF) continue;
+            std::nth_element(cand, cand + TOPC - 1, cand + nb, [&](int a, int b) { return logits[a] > logits[b]; });
+            thr = logits[cand[TOPC - 1]];
+            nb = TOPC;
+        }
+        if (nb > TOPC) {
+            std::nth_element(cand, cand + TOPC - 1, cand + nb, [&](int a, int b) { return logits[a] > logits[b]; });
+            nb = TOPC;
+        }
+        double S = St * std::exp((double)(mxt - mx) * itemp); // 文本段总和换到全局 max 基准
+        for (int j = 0; j < ns; j++) { // 特殊 token 不在 GPU 统计里, 并入候选和总和
+            cand[nb++] = spec[j];
+            S += std::exp((double)(logits[spec[j]] - mx) * itemp);
+        }
+        double sc = 0;
+        for (int i = 0; i < nb; i++) {
+            e[cand[i]] = std::exp((double)(logits[cand[i]] - mx) * itemp);
+            sc += e[cand[i]];
+        }
+        std::sort(cand, cand + nb, [&](int a, int b) { return e[a] > e[b]; });
+        if (top_k > 0) { // top_k <= 64 必然被候选覆盖, 截断后在截断集合内归一化 (HF 语义), 天然精确
+            if (top_k < nb) nb = top_k;
+            double norm = 0;
+            for (int i = 0; i < nb; i++) norm += e[cand[i]];
+            return pick_sorted(cand, nb, e, norm, top_p, min_p);
+        }
+        if (sc >= top_p * S) return pick_sorted(cand, nb, e, S, top_p, min_p);
+        // 候选质量不够 (实测 650 步 0 次), 掉到全量路径
+    }
+    // 全量路径: 拷贝 + 惩罚 + 全排序 (非默认参数形态 / 独立调用 / 候选不够时)
     float* l = G_swork.data();
     memcpy(l, logits, (uint64_t)VOCAB * sizeof(float));
     if (presence_penalty != 0 && hist) { // 出现过的 token 一次性减 presence_penalty
@@ -1065,48 +1211,85 @@ int glm_sample(const float* logits, float temperature, int top_k, float top_p, f
     int* idx = G_sidx.data();
     int m = 0;
     for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
-    if (think_ok) idx[m++] = THINK_END;
-    else {
-        idx[m++] = 154820;
-        idx[m++] = 154827;
-        idx[m++] = 154829;
+    for (int j = 0; j < ns; j++) idx[m++] = spec[j];
+    if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 带惩罚的贪心, 相同取 id 小的
+    if (top_k > 0 && top_k < m) { // top_k 截断 (HF 顺序: 在 top_p 之前)
+        std::nth_element(idx, idx + top_k, idx + m, [&](int a, int b) { return l[a] > l[b]; });
+        m = top_k;
     }
-    if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 贪心, 相同取 id 小的
-    int n = (top_k > 0 && top_k < m) ? top_k : m;
-    auto cmp = [&](int a, int b) { return l[a] > l[b]; };
-    if (n < m) std::nth_element(idx, idx + n, idx + m, cmp);
-    std::sort(idx, idx + n, cmp);
-    vector<double> p(n);
+    float mx = l[idx[0]];
+    for (int i = 1; i < m; i++)
+        if (l[idx[i]] > mx) mx = l[idx[i]];
     double sum = 0;
-    for (int i = 0; i < n; i++) {
-        p[i] = std::exp((double)(l[idx[i]] - l[idx[0]]) / temperature);
-        sum += p[i];
+    for (int i = 0; i < m; i++) {
+        e[idx[i]] = std::exp((double)(l[idx[i]] - mx) / temperature);
+        sum += e[idx[i]];
     }
-    int keep = n;
-    if (top_p < 1.0f) { // 降序累计, 保留首次达到 top_p 的最小前缀 (越过边界的那个也保留)
-        double cum = 0;
-        for (int i = 0; i < n; i++) {
-            cum += p[i] / sum;
-            if (cum >= top_p) {
-                keep = i + 1;
-                break;
-            }
-        }
-    }
-    if (min_p > 0) // 概率降序排列下, 低于 min_p * 最大概率的是一段后缀; 至少留 1 个
-        while (keep > 1 && p[keep - 1] < min_p * p[0]) keep--;
-    double tot = 0;
-    for (int i = 0; i < keep; i++) tot += p[i];
-    double r = (rng_next() >> 11) * 0x1p-53 * tot; // [0, tot) 均匀
-    for (int i = 0; i < keep; i++) {
-        r -= p[i];
-        if (r <= 0) return idx[i];
-    }
-    return idx[keep - 1];
+    std::sort(idx, idx + m, [&](int a, int b) { return e[a] > e[b]; });
+    return pick_sorted(idx, m, e, sum, top_p, min_p);
 }
 
 void glm_seed(uint64_t seed) { G_rng = seed; }
 int glm_ctx() { return G_ctx; }
+
+// 引擎模式 (与 qwen cuda 的队列结构相同, 单序列): glm_generate 把任务交给常驻生成线程 (prefill + decode + 采样), token 写进队列,
+// 每 token 无 python 调用; glm_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); glm_cancel 取消 (prefill 的 chunk 间与 decode 的每 token 处检查)
+void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lk(G_gq_mu);
+            G_gq_cv.wait(lk, [] { return G_gen_job; });
+            G_gen_job = false;
+        }
+        glm_prefill(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_lg.data());
+        G_gen_out.clear();
+        int in_think = G_ga.think;
+        for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
+            int t = glm_sample(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), in_think);
+            if (in_think && t == 154842) in_think = 0;
+            G_gen_out.push_back(t);
+            {
+                std::lock_guard<std::mutex> lk(G_gq_mu);
+                G_gq.push_back(t);
+            }
+            G_gq_cv.notify_all();
+            if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
+            glm_step(t, G_gen_lg.data());
+        }
+        std::lock_guard<std::mutex> lk(G_gq_mu);
+        G_gen_done = true;
+        G_gq_cv.notify_all();
+    }
+}
+
+void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new) {
+    {
+        std::unique_lock<std::mutex> lk(G_gq_mu);
+        G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
+        G_rng = seed;
+        G_gen_cancel.store(0);
+        G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
+        G_pos = 0; // 每次生成都是全新对话 (磁盘前缀缓存接入时再改)
+        G_gen_toks.assign(toks, toks + n);
+        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_gq.clear();
+        G_gq_rd = 0;
+        G_gen_done = false;
+        G_gen_job = true;
+    }
+    G_gq_cv.notify_all();
+    if (!G_gen_th.joinable()) G_gen_th = std::thread(gen_loop); // 首次启动常驻线程
+}
+
+int glm_next(int* buf, int cap) {
+    std::unique_lock<std::mutex> lk(G_gq_mu);
+    G_gq_cv.wait(lk, [] { return G_gq_rd < G_gq.size() || G_gen_done; });
+    int m = 0;
+    while (m < cap && G_gq_rd < G_gq.size()) buf[m++] = G_gq[G_gq_rd++];
+    return m; // 0 = 生成结束
+}
+
+void glm_cancel() { G_gen_cancel.store(1); }
 
 void glm_dbg_lmq8(uint64_t off, uint64_t n, uint8_t* out) { // 回读 lm_head Q8_0 字节 (验证布局/语义用)
     Cu::use();

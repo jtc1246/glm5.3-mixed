@@ -208,12 +208,10 @@ def make_usage(p, n_out): # OpenAI 格式的 usage; 缓存统计字段先保留 
             "prompt_tokens_details": {"cached_tokens": 0, "uncached_tokens": n_in}}
 
 
-def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行
+def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= glm.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
-    glm.reset()
-    glm.seed(p["seed"] if p["seed"] is not None else random.getrandbits(63))
-    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], **p["sampling"])
+    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), **p["sampling"])
 
 
 class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇到 </think> 切换到正文; 文本原样, 不去掉任何字符
@@ -247,6 +245,8 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
 
 
 class Handler(BaseHTTPRequestHandler):
+    disable_nagle_algorithm = True # 流式每 token 一个小包; 本机回环实测开关无差别, 只是预防远程访问时 Nagle 与延迟 ACK 互锁
+
     def log_message(self, fmt, *args):
         pass
 

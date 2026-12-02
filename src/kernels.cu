@@ -1545,5 +1545,51 @@ __global__ void __launch_bounds__(128) k_idx_post_pf(const float* KRAW, const fl
     } else if (tid >= 64) qo[tid] = __float2half(qr[tid]);
 }
 
+// logits 统计 (采样快路径): 文本段 [0, N_TEXT) 的 max 与 sum(exp((l-max)*itemp)), itemp 在 dyn[3] (float bits)
+// 三连发固定 128 block: k_lstat1 (分块 max, 顺带清 S) -> k_lstat2 (块间 max + 分块 exp 求和原子加) -> k_lstat_wb (回写映射 pinned 尾区)
+__global__ void k_lstat1(const float* l, float* blkmax, double* S) {
+    const int N_TEXT = 154820;
+    __shared__ float sm[256];
+    float m = -1e30f;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < N_TEXT; i += 128 * 256) m = fmaxf(m, l[i]);
+    sm[threadIdx.x] = m;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+        __syncthreads();
+    }
+    if (!threadIdx.x) blkmax[blockIdx.x] = sm[0];
+    if (!blockIdx.x && !threadIdx.x) *S = 0;
+}
+
+__global__ void k_lstat2(const float* l, const float* blkmax, const int* dyn, float* mxout, double* S) {
+    const int N_TEXT = 154820;
+    __shared__ float sm[128];
+    __shared__ double sd[256];
+    if (threadIdx.x < 128) sm[threadIdx.x] = blkmax[threadIdx.x];
+    __syncthreads();
+    for (int s = 64; s; s >>= 1) {
+        if (threadIdx.x < s) sm[threadIdx.x] = fmaxf(sm[threadIdx.x], sm[threadIdx.x + s]);
+        __syncthreads();
+    }
+    float mx = sm[0];
+    float itemp = __int_as_float(dyn[3]);
+    double a = 0;
+    for (int i = blockIdx.x * 256 + threadIdx.x; i < N_TEXT; i += 128 * 256) a += (double)expf((l[i] - mx) * itemp);
+    sd[threadIdx.x] = a;
+    __syncthreads();
+    for (int s = 128; s; s >>= 1) {
+        if (threadIdx.x < s) sd[threadIdx.x] += sd[threadIdx.x + s];
+        __syncthreads();
+    }
+    if (!threadIdx.x) atomicAdd(S, sd[0]);
+    if (!blockIdx.x && !threadIdx.x) *mxout = mx;
+}
+
+__global__ void k_lstat_wb(const float* mx, const double* S, float* tail) { // tail = pinned 尾区: [2] mx, [4..5] S (double)
+    tail[2] = *mx;
+    *(double*)(tail + 4) = *S;
+}
+
 } // extern "C"
 } // namespace

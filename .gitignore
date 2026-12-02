@@ -6,3 +6,4 @@ vendor/llama.cpp/
 tests/down_compact_experiment.patch
 tests/pf_down_ref.f32
 tests/tokdb_tmp/
+tests/bench_topk_scan

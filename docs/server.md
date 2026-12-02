@@ -18,7 +18,7 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 | `--model-name` | glm-5.3 | 对外模型名; 请求里的 model 不校验 |
 | `--cache-dir` | 不启用 | 缓存目录: 输出 token 缓存 (sqlite); 以后的磁盘前缀缓存也放这里 |
 
-推理引擎是单序列全局状态, 请求用全局锁串行, 并发请求在 python 排队 (流式请求先回响应头, 排队不会超时)。
+推理引擎是单序列全局状态, 请求用全局锁串行, 并发请求在 python 排队 (流式请求先回响应头, 排队不会超时)。生成是 qwen cuda 引擎那样的队列结构 (单序列版): `glm_generate` 启动 C++ 后台线程 (prefill + decode + 采样), token 写进队列, python 只用 `glm_next` 阻塞批量取 (**每 token 没有 python 调用**); 客户端断开时 `glm_cancel` 取消, prefill 的 chunk 之间和 decode 的每个 token 处都检查。
 
 接口: `POST /v1/chat/completions` (或 /chat/completions), `GET /v1/models`, `GET /health`。
 
@@ -28,11 +28,13 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 
 采样默认值是 GLM 官方 generation_config: temperature 1.0, top_p 0.95 (top_k / min_p / presence_penalty 关闭)。采样在 C++ 里 (`glm_sample`), 过滤语义与顺序按 HF transformers: presence_penalty → temperature → top_k → top_p → min_p; 可采样集合 = 普通文本 [0, 154820) + 结束 token (思考中换成 `</think>`, 思考中不能直接结束); 其余控制 token 不参与采样。结束 token 三个: `<|endoftext|>` `<|user|>` `<|observation|>`。
 
+采样实现 (GLM 没有官方 top_k, 默认对全词表做 top_p, 不能像 qwen 那样靠 top_k=20 把排序截小): 快路径 ~0.1ms/token — GPU 在 decode graph 里顺带算好文本段 max 和 `sum(exp((l-max)/T))` (k_lstat1/2/wb, 随尾字一起落在 pinned 尾区, 零额外同步), host 扫一遍 logits 维护 top-64 候选 (阈值过滤+延迟压缩, 不算 exp), 候选质量 ≥ top_p×总量 时 (真实 logits 实测恒成立, 650/650) top_p 边界必在候选内, 在候选上截断后前缀和+二分抽样, 结果与全量路径逐 seed 一致 (tests/test_sample_fast.py, 8 种参数形态 ×3000 seed)。presence_penalty≠0 / top_k>64 / top_p≥1 / 候选不够 / 非引擎 logits 时走全量路径 (全排序, ~15ms, 语义基准)。
+
 ### thinking / reasoning_effort
 
 - `reasoning_effort`: `low` / `high` / `max` (默认 max, 与模板一致: 模板只认 low/high, 其它值都当 max); `none` / `minimal` 表示关闭思考; 其余值 400
 - effort 渲染成**序列最开头**的系统信息 `[gMASK]<sop><|system|>Reasoning Effort: Low/High/Max` — 改 effort 整个前缀都变 (将来的磁盘前缀缓存会整体失效, 多轮对话保持 effort 不变才有缓存收益)
-- `enable_thinking: false` (或 effort none/minimal): 生成提示从 `<|assistant|><think>` 变成 `<|assistant|><think></think>`, 与模板历史里非思考轮次的表示一致 (官方模板没有这个开关, 这是本服务的扩展)
+- `enable_thinking: false` (或 effort none/minimal): 生成提示从 `<|assistant|><think>` 变成 `<|assistant|><think></think>`, 与模板历史里非思考轮次的表示一致 (官方模板没有这个开关, 这是本服务的扩展)。⚠️ 对 GLM-5.3 这是分布外用法 (官方模板永远思考), temp>0 时偶发把思考内容漏进正文并陷入重复循环不收尾 (实测同一请求 temp 1.0 一次正常结束 272 token, 一次循环到 37984 token 仍不停, 只能靠断开止损), 谨慎使用
 - 开 thinking 时回复里 `</think>` 之前的内容在 `reasoning_content`, 之后在 `content`; 多轮时客户端把两个字段原样回传即可精确还原
 
 ## 3. 分词与 token 拼接 (必须绝对准确)
