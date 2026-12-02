@@ -28,6 +28,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 权重不在本仓库, 默认位于 `/root/local_llm/models/` (所有脚本/工具可用环境变量 `GLM_MODELS` 改权重根目录):
 
 - `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
+- 下载: 全部 84 个文件的完整 HF 镜像 [jtc1246/glm5.3-mixed-huawei-cuda](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda) (revision [`4cea91a5`](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda/tree/4cea91a514229f739db005f3ccca33f8c30cf86f), 远端 LFS sha256 与本地逐字节一致, 含逐文件清单 glm53_local_manifest.json 与生成日志 mirror.log)
 - 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
 
 ## 构建
