@@ -1,6 +1,6 @@
 # 本地权重格式规范 (纯二进制, 无文件头)
 
-2026-11-29。所有文件都是裸数据, 偏移由本文件的固定布局决定, 多维张量一律 C 行主序, 小端。生成脚本: scripts/export_cuda_bin.py / scripts/consolidate_npu_experts.py。tokenizer 用 models/glm53_pollard_gptq/tokenizer.json (官方原版)。
+2026-11-29。所有文件都是裸数据, 偏移由本文件的固定布局决定, 多维张量一律 C 行主序, 小端。生成脚本: scripts/export_cuda_bin.py / scripts/consolidate_npu_experts.py。tokenizer 用 models/glm53_pollard_gptq/tokenizer.json (官方原版)。全部文件的 HF 镜像与逐文件 sha256 清单见 README 权重章节, 由 hf_mirror/ 从源仓库流式复现生成 (无需本地权重)。
 
 常量: q4_K 行字节 = k/256*144 (ggml 标准 BlockQ4K, 256 元/块/144B); fp8 = e4m3 1B/元 + f32 块 scale (128x128, 行主序); bf16/fp16/f32/i32 为通常含义。
 
