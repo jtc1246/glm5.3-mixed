@@ -16,6 +16,7 @@
 #include <unistd.h>
 #include <vector>
 #include "cu.h"
+#include "cache.h"
 #include "npu.h"
 
 using std::string;
@@ -129,6 +130,9 @@ bool G_gen_done = true;
 bool G_gen_job = false; // 有待运行的生成任务 (参数在下面的 G_ga / G_gen_toks)
 std::atomic<int> G_gen_cancel{0};
 struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, max_new; } G_ga;
+int G_gen_ncp = 0; // 本次生成的缓存点数 (0 = 不用缓存)
+vector<int> G_gen_cpos; // 缓存点位置
+vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
 vector<int> G_gen_toks; // 本次生成的 prompt (容量 init 时预留)
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
@@ -1008,6 +1012,7 @@ void glm_prefill(const int* toks, int n, float* out_logits) {
         lastT = T2 ? T2 : T1;
         lastbi = T2 ? 1 : 0;
         c0 += T1 + T2;
+        Cache::cache_crossed(G_pos); // 已算完的缓存点后台拷出写盘 (不启用时是空操作)
         fprintf(stderr, "\rℹ️ prefill %d/%d (%.1f tok/s)", c0, n, c0 / (now_s() - t0));
     }
     fprintf(stderr, "\n");
@@ -1241,7 +1246,10 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
             G_gq_cv.wait(lk, [] { return G_gen_job; });
             G_gen_job = false;
         }
-        glm_prefill(G_gen_toks.data(), (int)G_gen_toks.size(), G_gen_lg.data());
+        int n = (int)G_gen_toks.size();
+        G_pos = Cache::cache_begin(G_gen_toks.data(), n, G_gen_ncp, G_gen_cpos.data(), G_gen_chash.data(), G_gen_ckey.data()); // 命中的前缀直接从盘加载
+        glm_prefill(G_gen_toks.data() + G_pos, n - G_pos, G_gen_lg.data());
+        Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
         G_gen_out.clear();
         int in_think = G_ga.think;
         for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
@@ -1255,23 +1263,32 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
             G_gq_cv.notify_all();
             if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
             glm_step(t, G_gen_lg.data());
+            Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
         }
+        Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
         std::lock_guard<std::mutex> lk(G_gq_mu);
         G_gen_done = true;
         G_gq_cv.notify_all();
     }
 }
 
-void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new) {
+void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
+                  int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key) { // n_cp 等是前缀缓存点 plan (glm.py cache_plan), 不用缓存传 0/空
     {
         std::unique_lock<std::mutex> lk(G_gq_mu);
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
         G_rng = seed;
         G_gen_cancel.store(0);
         G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
-        G_pos = 0; // 每次生成都是全新对话 (磁盘前缀缓存接入时再改)
+        G_pos = 0; // 每次生成都是全新对话 (命中的前缀由 cache_begin 加载并设 G_pos)
         G_gen_toks.assign(toks, toks + n);
         G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_gen_ncp = n_cp;
+        if (n_cp > 0) {
+            G_gen_cpos.assign(cp_pos, cp_pos + n_cp);
+            G_gen_chash.assign(cp_hash, cp_hash + (size_t)n_cp * 32);
+            G_gen_ckey.assign(cp_key, cp_key + (size_t)n_cp * 32);
+        }
         G_gq.clear();
         G_gq_rd = 0;
         G_gen_done = false;
@@ -1290,6 +1307,15 @@ int glm_next(int* buf, int cap) {
 }
 
 void glm_cancel() { G_gen_cancel.store(1); }
+
+void glm_cache_init(const char* dir) { // glm_init 之后调用; 模型标识 = 权重目录名 + attn 权重字节数 (换权重/量化需要换缓存目录)
+    char tag[320];
+    std::string base = G_dir.substr(G_dir.find_last_of('/') + 1);
+    snprintf(tag, sizeof(tag), "glm53-mixed %s attn=%lld kv=q8_0 v1", base.c_str(), (long long)file_size((G_dir + "/cuda/attn_q4k.bin").c_str()));
+    Cache::cache_init(dir, tag, G_cache, G_cscale, G_idxc, (uint64_t)G_ctx, N_LAYER, KV_DIM, N_IDX, IDX_HD);
+}
+
+void glm_cache_stats(int* out) { Cache::cache_stats(out); } // [命中 token, 输入写入 token, 输出写入 token]
 
 void glm_dbg_lmq8(uint64_t off, uint64_t n, uint8_t* out) { // 回读 lm_head Q8_0 字节 (验证布局/语义用)
     Cu::use();

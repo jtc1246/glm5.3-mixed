@@ -9,4 +9,4 @@ export CANN_HOME="${CANN_HOME:-/root/ascend-npu-test/cann/ascend-toolkit/latest}
 set +u
 source "$CANN_HOME/set_env.sh"
 set -u
-exec python -u server.py "$@"
+exec python -u server.py --port 8001 --cache-dir ../glm53_cache

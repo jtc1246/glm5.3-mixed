@@ -45,12 +45,23 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 - build_tokens 按 chat_template.jinja 的结构直接拼 token: 控制 token 只按 id 插入, 正文只按文本分词 (**任何文本都不可能产生控制 token**, 防注入; 模板级对拍: tests/test_template.py 与官方 jinja 渲染 + HF 整段编码逐 token 一致)
 - 与官方模板的有意偏差 (与 qwen 相同): assistant 历史正文**不做 strip**, 按 "生成提示 + 模型原样生成的内容" 还原; tool 消息块不做模板里按 tool_call id 的排序 (按消息顺序渲染); 不支持 tools 定义与 assistant 历史里的 tool_calls 字段 (忽略)
 
-## 4. 缓存目录与输出 token 缓存
+## 4. 缓存目录: 输出 token 缓存 + 磁盘前缀缓存
 
 - 缓存目录规则与 qwen 相同: 必须是 (不存在且上级存在) / 空目录 / 有 cache.lock 的目录, flock 独占, 被占用时打印占用者 (/proc/locks) 并退出; tmp/ 启动时清空
 - 输出 token 缓存 `output_tokens.sqlite3`: 每行 (文本 utf-8 的 sha256 → 生成时的 token 序列, 每个 3 字节小端), 生成结束 (含客户端断开) 时思考和正文各存一行
-- build_tokens 时每段正文先查这个缓存, 命中就直接用生成时的 token 序列 (之前的结构文本单独分词): 解决 BPE 重新分词与生成序列不同的问题, 多轮的 prompt token 与上一轮实际算过的 KV 逐 token 一致, 是将来磁盘前缀缓存命中输出点的前提
-- 磁盘前缀缓存 (KV 落盘) 还没做, usage 里的 cached_tokens 恒为 0
+- build_tokens 时每段正文先查这个缓存, 命中就直接用生成时的 token 序列 (之前的结构文本单独分词): 解决 BPE 重新分词与生成序列不同的问题, 多轮的 prompt token 与上一轮实际算过的 KV 逐 token 一致, 是磁盘前缀缓存命中输出点的前提
+
+### 磁盘前缀缓存 (KV 落盘, src/cache.h)
+
+整体与 qwen 相同 (docs/cuda_impl.md 4.2), 但本引擎没有 DeltaNet 槽状态, 只有 KV, 所以没有 state 文件/量化线程/2048/512 写入规则 — **每个消息边界都是缓存点, 无论多短**:
+
+- **缓存点**: 每个角色 token (`<|system|>` `<|user|>` `<|assistant|>` `<|observation|>`) 之前 (glm.cache_plan); 末尾生成提示的 `<|assistant|>` 也是一个点。输出缓存点 = prompt + 输出 (不含结束 token, 它没算进 KV): 下一轮的角色 token 正好接在这个位置, 所以**任何结束方式 (正常/长度上限/客户端断开) 都会写输出点**, 配合输出 token 缓存精确还原, 下一轮可整体命中 (qwen 必须以 im_end 结束才写, 因为它的点要含 im_end 本身)
+- **key 链**: 段 hash = sha256(段 token 的 int32 小端), 点 key = sha256(hash[0]‖…‖hash[i]); 输出点的 key 由 C++ 接上输出 token 算
+- **目录/文件**: 每点一个目录 `<dir>/ab/cd/<64 hex key>`: `metadata.txt` (文本, 最后写, 末行 END 才有效; 含模型标识, 不一致视为无效) + `kvcache.bin` (本段 KV, direct IO, 若干子段各补 4096: 大输入段按 8192 token 切, 输出按 1024 token 增量追加)。每 token 50424B (78 层 Q8_0 两平面 + 21 个 indexer fp8); 输出点先写 `tmp/out_N/` 结束时整目录改名
+- **时序**: 查找/加载在生成线程 (prefill 之前, 命中的连续前缀从盘 h2d, G_pos 直接跳过); prefill 每过一个 chunk 对把已算完的点 d2h 拷出交给写盘线程 (后台写, 磁盘慢只压队列不阻塞计算, 队列有 4GB 上限); **第一个 token 之前等输入点全部写完, 结束 (关闭连接) 前等输出点写完**。写盘线程只做文件 IO, 所有 GPU 拷贝在生成线程
+- **一致性**: KV 盘上按量化字节原样往返, 命中后与不缓存的输出逐 token 一致 (tests/test_prefix_cache.py)。例外: 多轮命中输出点时用的是生成时的逐 token KV, 与"不开缓存把上轮输出重新批量 prefill"有量化噪声级差异 (KL ~3e-3, 批量 vs 逐 token 的已知结论), 贪心可能分叉 — 缓存路径更忠实, 非 bug
+- **usage**: `prompt_tokens_details` = {cached_tokens (命中), uncached_tokens, cache_written_tokens (输入新写入)}, `completion_tokens_details` = {cache_written_tokens (输出点写入)}
+- 暂未实现: 清理线程 (只增不减); reasoning_effort 在序列最开头, 改 effort 整个缓存失效 (多轮保持不变才有收益)
 
 ## 5. 测试
 

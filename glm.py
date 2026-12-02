@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # libglm.so 的 ctypes 包装: 生成在 C++ 后台线程 (glm_generate: prefill + decode + 采样, token 写进队列),
 # python 只用 glm_next 批量取, 每 token 没有 python 调用; 提前 close (客户端断开) 时 glm_cancel 取消
-import os, sys, time, ctypes
+import os, sys, time, ctypes, hashlib
+from array import array
 import numpy as np
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 VOCAB = 154880
 EOS_IDS = (154820, 154827, 154829) # <|endoftext|> <|user|> <|observation|>
+ROLE_IDS = (154826, 154827, 154828, 154829) # <|system|> <|user|> <|assistant|> <|observation|> (消息边界 = 缓存点)
 THINK_END = 154842 # </think>
 G_lib = None
 
@@ -15,28 +17,57 @@ def log(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
-def load(model_dir, gpu=0):
+def load(model_dir, gpu=0, cache_dir=None):
+    # cache_dir: 磁盘前缀缓存目录 (调用方已检查并加锁), None 不启用
     global G_lib
     G_lib = ctypes.CDLL(os.path.join(ROOT, "src/cmake_build/libglm.so"))
     G_lib.glm_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
-    G_lib.glm_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int]
+    G_lib.glm_generate.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_uint64, ctypes.c_int, ctypes.c_int,
+                                   ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p, ctypes.c_char_p]
     G_lib.glm_next.restype = ctypes.c_int
     G_lib.glm_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
     G_lib.glm_ctx.restype = ctypes.c_int
+    G_lib.glm_cache_init.argtypes = [ctypes.c_char_p]
     G_lib.glm_init(model_dir.encode(), gpu)
+    if cache_dir is not None:
+        G_lib.glm_cache_init(cache_dir.encode())
+
+
+def cache_plan(ids):
+    # 前缀缓存的缓存点: 每个角色 token 之前 (消息边界); 第 i 段 = token [pos[i-1], pos[i]), hash[i] = sha256(段 token 的 int32 小端序列化),
+    # key[i] = sha256(hash[0] || ... || hash[i]); 输出缓存点 (不含结束 token) 的 key 由 C++ 接上输出 token 算
+    pos = [j for j in range(1, len(ids)) if ids[j] in ROLE_IDS]
+    hs, ks, acc, s = [], [], hashlib.sha256(), 0
+    for e in pos:
+        h = hashlib.sha256(array("i", ids[s:e]).tobytes()).digest()
+        acc.update(h)
+        hs.append(h)
+        ks.append(acc.copy().digest())
+        s = e
+    return (pos, b"".join(hs), b"".join(ks))
+
+
+def cache_stats(): # 生成结束之后: (命中 token, 输入写入 token, 输出写入 token); 未启用时全 0
+    out = (ctypes.c_int * 3)()
+    G_lib.glm_cache_stats(out)
+    return tuple(out)
 
 
 def ctx():
     return G_lib.glm_ctx()
 
 
-def generate(prompt_tokens, max_new_tokens, *, thinking, seed, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0):
-    # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置)
+def generate(prompt_tokens, max_new_tokens, *, thinking, seed, cache=None, temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0):
+    # 生成器: 逐个返回新 token id; 每次调用都是全新对话 (C++ 内部重置, 命中的缓存前缀从盘加载)
     # 采样默认值是 GLM 官方 generation_config (temperature 1.0, top_p 0.95), 其余中性关闭
     # thinking: 生成是否从思考中开始; 结束 token / 思考规则和采样都在 C++ 里 (glm_sample)
+    # cache: cache_plan 的返回值 (启用磁盘前缀缓存时), None 不用缓存
     t0 = time.time()
     ids = np.asarray(prompt_tokens, dtype=np.int32)
-    G_lib.glm_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, int(thinking), max_new_tokens)
+    pos, hs, ks = cache if cache is not None and cache[0] else ([], b"", b"")
+    cpos = np.asarray(pos, dtype=np.int32) if pos else None
+    G_lib.glm_generate(ids.ctypes.data, len(ids), temperature, top_k, top_p, min_p, presence_penalty, seed, int(thinking), max_new_tokens,
+                       len(pos), cpos.ctypes.data if cpos is not None else None, hs, ks)
     buf = (ctypes.c_int * 256)()
     n, t1 = 0, None
     try:

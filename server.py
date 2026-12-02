@@ -198,20 +198,23 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     if body.get("sampler_cpp") is not None or body.get("sampler_data") is not None:
         raise BadRequest("自定义采样 (sampler_cpp) 暂未支持")
     so = body.get("stream_options")
-    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed,
+    cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
+    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed, "cache": cache,
             "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
-def make_usage(p, n_out): # OpenAI 格式的 usage; 缓存统计字段先保留 (磁盘前缀缓存还没做, 都是 0)
+def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cached_tokens 用 OpenAI 的名字, 其余是前缀缓存统计
+    hit, w_in, w_out = glm.cache_stats() if p["cache"] is not None else (0, 0, 0)
     n_in = len(p["ids"])
     return {"prompt_tokens": n_in, "completion_tokens": n_out, "total_tokens": n_in + n_out,
-            "prompt_tokens_details": {"cached_tokens": 0, "uncached_tokens": n_in}}
+            "prompt_tokens_details": {"cached_tokens": hit, "uncached_tokens": n_in - hit, "cache_written_tokens": w_in},
+            "completion_tokens_details": {"cache_written_tokens": w_out}}
 
 
 def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= glm.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
-    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), **p["sampling"])
+    yield from glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"], **p["sampling"])
 
 
 class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇到 </think> 切换到正文; 文本原样, 不去掉任何字符
@@ -387,9 +390,9 @@ def main():
     if G_args.cache_dir is not None:
         G_cache_dir = open_cache_dir(G_args.cache_dir)
         open_tokdb(G_cache_dir)
-        log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存已启用)")
+        log(f"ℹ️ 缓存目录 {G_cache_dir} (输出 token 缓存 + 磁盘前缀缓存)")
     glm_tok.load(G_args.tokenizer)
-    glm.load(G_args.model_dir, G_args.gpu)
+    glm.load(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
     server = ThreadingHTTPServer((G_args.host, G_args.port), Handler)
     server.daemon_threads = True
     log(f"✅ 全部加载完成 ({time.time() - t0:.1f}s), 模型 {G_args.model_name}, 上下文 {glm.ctx()}, 服务已启动 http://{G_args.host}:{server.server_address[1]}/v1")

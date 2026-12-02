@@ -55,16 +55,22 @@ def main():
     ok = a["choices"][0]["message"] == b["choices"][0]["message"]
     fails += not ok
     log(f"{'✅' if ok else '❌'} [seed 一致性] {a['choices'][0]['message']['content']!r} vs {b['choices'][0]['message']['content']!r}")
-    r1 = post({"messages": [{"role": "user", "content": "我心里想了一个数字 37, 记住它。只回答好的。"}], "reasoning_effort": "low", "temperature": 0})
+    body = {"messages": [{"role": "user", "content": "我心里想了一个数字 37, 记住它。只回答好的。"}], "reasoning_effort": "low", "temperature": 0}
+    r1 = post(body)
     m1 = r1["choices"][0]["message"]
+    r1b = post(body) # 相同请求: 启用缓存目录时应命中前缀缓存
+    cached = r1b["usage"]["prompt_tokens_details"].get("cached_tokens", 0)
+    ok = r1b["choices"][0]["message"] == m1 and cached > 0
+    fails += not ok
+    log(f"{'✅' if ok else '❌'} [重复请求命中前缀缓存] cached_tokens={cached} usage={r1b['usage']}")
     msgs = [{"role": "user", "content": "我心里想了一个数字 37, 记住它。只回答好的。"},
             {"role": "assistant", "content": m1["content"], "reasoning_content": m1.get("reasoning_content", "")},
             {"role": "user", "content": "我刚才想的数字是多少? 只回答数字。"}]
     r2 = post({"messages": msgs, "reasoning_effort": "low", "temperature": 0})
     c = r2["choices"][0]["message"]["content"]
-    ok = "37" in c
+    ok = "37" in c and r2["usage"]["prompt_tokens_details"].get("cached_tokens", 0) >= r1["usage"]["prompt_tokens"]
     fails += not ok
-    log(f"{'✅' if ok else '❌'} [多轮 (历史原样回传, 输出 token 缓存路径)] {c!r} usage={r2['usage']}")
+    log(f"{'✅' if ok else '❌'} [多轮 (tokdb 还原 + 命中到上一轮输出点)] {c!r} usage={r2['usage']}")
     try:
         post({"messages": [{"role": "user", "content": "hi"}], "reasoning_effort": "medium"})
         fails += 1
