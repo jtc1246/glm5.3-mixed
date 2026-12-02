@@ -59,7 +59,7 @@
 
 ## 3. 否决与证伪记录 (省得再走一遍)
 
-- **down 紧凑写 + 芯内归并** (12-01, 实现并实测后回滚): 把 tixl.GetValue+原子加散射换成紧凑池顺序写, gemm 侧只省 ~0.2ms, 而归并必须把 partial 再读一遍 (25MB + y RMW ≈ +2.7ms 带宽硬成本), 净 −2.5ms 负优化。**结论: down 的固定成本在输出 DMA 描述符数量 (行数x列块) 和 epilogue 指令上, 散射形式无关紧要; 任何 pool+归并方案数学上注定劣于原子散射**。废弃 patch 与参考 dump 为本地未入库产物 (tests/down_compact_experiment.patch / pf_down_ref_old.f32); 复现参考基线: git 历史 8d73d1e 的 kernel 构建 + tests/probe_pf_scaling.py 的 PF_DUMP 模式
+- **down 紧凑写 + 芯内归并** (12-01, 实现并实测后回滚): 把 tixl.GetValue+原子加散射换成紧凑池顺序写, gemm 侧只省 ~0.2ms, 而归并必须把 partial 再读一遍 (25MB + y RMW ≈ +2.7ms 带宽硬成本), 净 −2.5ms 负优化。**结论: down 的固定成本在输出 DMA 描述符数量 (行数x列块) 和 epilogue 指令上, 散射形式无关紧要; 任何 pool+归并方案数学上注定劣于原子散射**。废弃 patch 为本地未入库存档 (tests/down_compact_experiment.patch); 旧 kernel 的参考基线可用 git 历史 8d73d1e 的构建 + tests/probe_pf_scaling.py 的 PF_DUMP 模式重建; 当前 kernel 的 probe 参考 dump 为 tests/pf_down_ref.f32 (本地未入库, 同样可随时用 PF_DUMP 再生)
 - **半 chunk 错层流水** (设计期否决): token 切半后 NPU 每专家权重搬运固定成本不随 token 减半 (~7ms), 半批 kernel ~15ms 而非 12, 上限 ~310-330; 跨 chunk 方案 (v18) 保持整批效率上限 ~380, 且设备缓冲零增加
 - **NPU 整层融合** (11-30): k_moe_layer 单 kernel + GM 槽位屏障 x3 实测 175µs vs 分链 158µs — 310P 预入队+FAST_LAUNCH 的 kernel 边界仅 ~5-7µs, 比核间 GM 屏障便宜, 链式小 kernel 不值得融合
 - **aclrtMemcpyAsync** (11-30): 流尾 d2h / 独立流 h2d 每批 +240µs (runtime 慢路径), doorbell 体系必须全同步拷贝
