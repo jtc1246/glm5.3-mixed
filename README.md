@@ -9,9 +9,12 @@ GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专�
 OpenAI 兼容服务 (推荐, 详见 [docs/server.md](docs/server.md)):
 
 ```bash
-./start.sh --port 8000 --cache-dir /path/to/cache   # 自动 source CANN 环境; --cache-dir 可选 (输出 token 缓存)
+source $CANN_HOME/set_env.sh   # 必须, 否则 dlopen libacl_rt.so 失败
+python -u server.py --port 8000 --cache-dir /path/to/cache   # --cache-dir 可选 (输出 token 缓存)
 curl http://127.0.0.1:8000/v1/chat/completions -d '{"messages": [{"role": "user", "content": "你好"}]}'
 ```
+
+仓库根的 `start.sh` 是本人本地使用的启动脚本 (参数和路径写死为本机配置), 其它环境按需修改后再用。
 
 命令行单次问答:
 
@@ -38,12 +41,22 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 - `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
 - 下载: 全部 84 个文件的完整 HF 镜像 [jtc1246/glm5.3-mixed-huawei-cuda](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda) (revision [`4cea91a5`](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda/tree/4cea91a514229f739db005f3ccca33f8c30cf86f), 远端 LFS sha256 与本地逐字节一致, 含逐文件清单 glm53_local_manifest.json 与生成日志 mirror.log)
-- 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
+- 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 [zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
+- **tokenizer 与模板 (必需, 不在上述镜像里)**: 服务和测试还需要 `tokenizer.json` + `chat_template.jinja` (官方原版, 共 ~20MB), 单独下载 [tokenizer.json](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/tokenizer.json) 和 [chat_template.jinja](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/chat_template.jinja), 放在 `$GLM_MODELS/glm53_pollard_gptq/` 下 (各脚本的默认位置, server 也可用 `--tokenizer` 指定)
 
-## 构建
+## 环境与构建
+
+python 环境与 [qwen3.8_27b_reference](https://github.com/jtc1246/qwen3.8_27b_reference) 相同 (conda env `local_llm`, 创建方式见其 README "环境准备"一节), 之后没有再装过新的包; [requirements.txt](requirements.txt) 即该环境的 pip freeze (与 qwen 的 requirements_cuda.txt 相同):
 
 ```bash
-cd src && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++
+pip install -r requirements.txt --extra-index-url https://download.pytorch.org/whl/cu132
+conda install -n local_llm --override-channels -c conda-forge cuda-nvcc=13.2.86   # 编译 CUDA kernel 用
+```
+
+CANN (昇腾编译器 + 运行时, `CANN_HOME` 指向其 ascend-toolkit/latest) 的下载、校验与用户态安装见 [ascend_usage](https://github.com/jtc1246/ascend_usage); 昇腾驱动和 NVIDIA 驱动需自行装好。
+
+```bash
+cd src && ./compile.sh   # 需 CANN_HOME、conda env local_llm (nvcc)、系统 g++; CUDA kernel 只编 sm_120
 ```
 
 ## 相关仓库

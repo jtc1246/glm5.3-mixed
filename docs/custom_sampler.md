@@ -8,7 +8,7 @@
 
 ### 1. 启用
 
-需要两样资源: 编译 so 时的 WAMR 源码 (`WAMR_DIR`), 运行服务时的编译镜像 `sampler_rootfs.tar` (与 qwen 的相同, [下载](https://github.com/jtc1246/qwen3.8_27b_reference/releases/download/wasm/sampler_rootfs.tar.7z))。启动参数:
+需要两样资源: 编译 so 时的 WAMR 源码 (`WAMR_DIR`, 用 qwen 仓库内的 [resources/WAMR-2.4.5.tar.gz](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/resources/WAMR-2.4.5.tar.gz)), 运行服务时的编译镜像 `sampler_rootfs.tar` (与 qwen 的相同, [下载](https://github.com/jtc1246/qwen3.8_27b_reference/releases/download/wasm/sampler_rootfs.tar.7z))。启动参数:
 
 | 参数 | 说明 |
 | --- | --- |
@@ -207,7 +207,7 @@ print(r["choices"][0]["message"]["content"]) # 你好，世界！
 
 ## 二、内部实现
 
-涉及的文件: `server.py` (请求字段)、[wasm_sampler.py](../wasm_sampler.py) (编译和缓存)、[wasm_sampler/prelude.h](../wasm_sampler/prelude.h) (强制包含的头文件)、[src/wasm_sampler.h](../src/wasm_sampler.h) (运行时)、`src/glm.cpp` (接入 gen_loop)、[tests/test_wasm_sampler.py](../tests/test_wasm_sampler.py)。编译和缓存部分与 qwen3.8_27b_reference 完全相同 (镜像通用), 这里只写差异, 完整说明见那边的 docs/custom_sampler.md。
+涉及的文件: `server.py` (请求字段)、[wasm_sampler.py](../wasm_sampler.py) (编译和缓存)、[wasm_sampler/prelude.h](../wasm_sampler/prelude.h) (强制包含的头文件)、[src/wasm_sampler.h](../src/wasm_sampler.h) (运行时)、`src/glm.cpp` (接入 gen_loop)、[tests/test_wasm_sampler.py](../tests/test_wasm_sampler.py)。编译和缓存部分与 qwen3.8_27b_reference 完全相同 (镜像通用), 这里只写差异, 完整说明见那边的 [docs/custom_sampler.md](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/docs/custom_sampler.md)。
 
 ### 1. 请求处理 (server.py)
 

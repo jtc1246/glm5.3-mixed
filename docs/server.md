@@ -5,7 +5,7 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 ## 1. 启动与参数
 
 ```bash
-./start.sh [server.py 的参数]   # 自动 source ~/.bashrc + conda activate local_llm + CANN set_env.sh
+source $CANN_HOME/set_env.sh && python -u server.py [参数]   # 仓库根的 start.sh 是本人本地启动脚本 (参数写死为本机配置), 按需修改后再用
 ```
 
 | 参数 | 默认 | 说明 |
@@ -62,7 +62,7 @@ python 侧三个文件 (都在仓库根): `glm_tok.py` (自实现 tokenizer) + `
 
 ### 磁盘前缀缓存 (KV 落盘, src/cache.h)
 
-整体与 qwen 相同 (docs/cuda_impl.md 4.2), 但本引擎没有 DeltaNet 槽状态, 只有 KV, 所以没有 state 文件/量化线程/2048/512 写入规则 — **每个消息边界都是缓存点, 无论多短**:
+整体与 qwen 相同 ([qwen 的 docs/cuda_impl.md](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/docs/cuda_impl.md) 4.2 节), 但本引擎没有 DeltaNet 槽状态, 只有 KV, 所以没有 state 文件/量化线程/2048/512 写入规则 — **每个消息边界都是缓存点, 无论多短**:
 
 - **缓存点**: 每个角色 token (`<|system|>` `<|user|>` `<|assistant|>` `<|observation|>`) 之前 (glm.cache_plan); 末尾生成提示的 `<|assistant|>` 也是一个点。输出缓存点 = prompt + 输出 (不含结束 token, 它没算进 KV): 下一轮的角色 token 正好接在这个位置, 所以**任何结束方式 (正常/长度上限/客户端断开) 都会写输出点**, 配合输出 token 缓存精确还原, 下一轮可整体命中 (qwen 必须以 im_end 结束才写, 因为它的点要含 im_end 本身)
 - **key 链**: 段 hash = sha256(段 token 的 int32 小端), 点 key = sha256(hash[0]‖…‖hash[i]); 输出点的 key 由 C++ 接上输出 token 算
