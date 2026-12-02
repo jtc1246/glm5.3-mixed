@@ -17,16 +17,16 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 - `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范)
 - `notes/` — 历史记录: [opt_history.md](notes/opt_history.md) (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
-- `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度) + `cu.h` + `repack_npu.cpp` (离线 repack 到 310P W4A8 布局); `compile.sh` 一键编译出 `libglm.so`
+- `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度 + 加载期专家 repack) + `cu.h`; `compile.sh` 一键编译出 `libglm.so`
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
-- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), test_repack (npu_packed 固化格式校验), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现)
+- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现)
 - `vendor/` — 入库的第三方参考: gguf-py (官方 q4_K 解码) 与 compressed-tensors 解包 helper。⚠️ 仓库外依赖: 跑离线量化脚本还需浅 clone llama.cpp 到 vendor/llama.cpp 并编译出 libggml-base.so (`git clone --depth 1 https://github.com/ggml-org/llama.cpp vendor/llama.cpp`); 推理引擎本身不依赖它
 
 ## 权重
 
 权重不在本仓库, 默认位于 `/root/local_llm/models/` (所有脚本/工具可用环境变量 `GLM_MODELS` 改权重根目录):
 
-- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB) + `npu_packed/` 8 芯 W4A8 包 (378GB)
+- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
 - 来源: 专家取自 bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ (int4 sym g128, GPTQ), 非专家取官方 zai-org/GLM-5.3 FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
 
 ## 构建

@@ -90,4 +90,4 @@
 - **混合制 (2026-11-29 定)**: GPU 放整专家 (每层 12 个, 槽位 0..11, 共 900 个 — gate 在 GPU 本地, 命中即本地算完整输出); 其余**每层 244 个专家在 8 芯间纯 TP 切分** (单流 TP 必赢)
 - **切分 (硬耦合约束: 每芯 gate/up 行数 = down 的 k 切片 = 256 的倍数 → 8 芯强制均分)**: gate+up 堆叠 [512 行, k=6144]/专家/芯 (芯 c 取行 c*256..+256), down [6144 行, k=256] (列切 c*256..+256)
 - **容量**: W4A8 包布局实际 0.547 B/w (每 16 行每 sp 2240B / 4096 权重) → 每芯每层每专家 2.58MB, 每芯 47.22GB (npu-smi free ~48.2GB, 余 ~1GB); 每芯另留设备侧常驻 ~1.7GB + 激活/doorbell/prefill 缓冲 (含奇偶双份上传缓冲与 f16 回传缓冲, 合计 <0.2GB)
-- **磁盘固化格式 (权重文件除改量化位数外绝对不再重写)**: npu_packed/chip{0..7}.bin, 每芯每层 244 专家 x [gu 1720320B][down 860160B], gu 每核 64 行 NI=4 SP=24, down 每核 768 行 3 块 NI=16 SP=1; kernel 布局与磁盘不一致时在加载期做纯字节置换 (见 docs/impl.md); 离线 repack = src/repack_npu.cpp (32 线程 12s/层), 独立 python 解码器 300 点抽查全过 (test_repack.py)
+- **磁盘固化格式 (权重文件除改量化位数外绝对不再重写)**: 只有 npu_experts/layer_{03..77}.bin (Pollard 原始 packing 按层整合); 各芯 kernel 布局 (每芯每层 244 专家 x [gu 1720320B NI=16][down 860160B 每核 3 块 NI=16]) 在加载期由 npu.h pack_expert_chip 直接生成 (见 docs/impl.md), 无离线 packed 文件 (旧 npu_packed/chip{0..7}.bin 与离线工具 src/repack_npu.cpp 已移除, 见 git 历史)

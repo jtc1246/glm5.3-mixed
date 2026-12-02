@@ -41,4 +41,3 @@ target_link_options(glm PRIVATE
     -Wl,-rpath-link,${CANN_HOME}/x86_64-linux/lib64
     -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/driver
     -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/common)
-add_executable(repack_npu repack_npu.cpp)

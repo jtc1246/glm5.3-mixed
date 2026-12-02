@@ -11,7 +11,7 @@
 
 ## 2. 权重加载 (格式转换全部在加载期, 磁盘文件只读)
 
-- NPU: 每芯 pread npu_packed/chip{c}.bin (47.2GB), gu 段做 ni4→ni16 纯字节置换 (磁盘固化 NI=4, kernel 要 NI=16 每核独吞一专家; 2KB/128B/256B 粒度 memcpy 藏进读盘, init 仅 +1s), down 原样; 以后 kernel 布局再变只改置换函数
+- NPU: 逐层读 npu_experts/layer_XX.bin (Pollard 原始 packing, 4.98GB/层), 32 线程直接 pack 成 kernel 布局 (gu NI=16 每核独吞一专家, down 每核 3 块 NI=16) 写入 8 芯 pinned staging 再 h2d; 读盘预取/pack/h2d 三段流水 (奇偶双缓冲), pack 约 4.3 CPU 秒/层, 藏进读盘时间; 无离线 packed 文件, 以后 kernel 布局或 GPU/NPU 专家分配再变只改 pack_expert_chip/load_all
 - GPU: attn/shared/dense q4_K 原样常驻; kv_b 的 k 段 (q_latent 用) 加载时解码+转置成 f16 [头][512][192] 行主序 (k=192 列访问不适合原位解码); lm_head fp16 → GPU kernel 转 ggml Q8_0 (与 quantize_row_q8_0_ref 逐字节一致) + 行内重排 272B 组 (16B 对齐 uint4 读); indexer fp8 → f16; embed/gate/norm 原样
 - KV cache: Q8_0 两平面 (量化值 [ctx][576B] + 块 scale [ctx][18 个 fp16]), 每层连续, GLM_CTX 决定容量 (默认 1M, 50.0GB); indexer key cache fp8 [21 槽][ctx][128B]
 

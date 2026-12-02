@@ -4,7 +4,7 @@
 // GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_gemm_w8gu2(带铃, 每核独吞一专家) -> k_silu_qx8(融合) -> k_gemm_w8sp -> done
 // x 的 qx8 量化在 CPU (照搬 qwen host_norm_push 思路), 上传即 [xrep|xaux]; 片上不跑任何 x 侧向量 kernel
 // (2026-11-30 实测否决整层融合: GM 屏障 x3 比 kernel 边界更贵, 融合链 175µs vs 分链 158µs; 预入队+FAST_LAUNCH 边界仅 ~5-7µs)
-// 权重 = repack_npu 产出的 chip{c}.bin; 专家地址动态 -> kernel 从 GM 表取偏移 (host 敲铃前写好)
+// 权重加载时直接从 npu_experts/layer_XX.bin (Pollard 原始 packing) repack 成 kernel 布局, 无离线 packed 文件; 专家地址动态 -> kernel 从 GM 表取偏移 (host 敲铃前写好)
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 #include <algorithm>
@@ -19,6 +19,7 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "repack.h"
 #include "aclrtlaunch_k_db_gate.h"
 #include "aclrtlaunch_k_qx8.h"
 #include "aclrtlaunch_k_qx8g.h"
@@ -39,6 +40,8 @@ const uint64_t GU_BYTES = 1720320, DN_BYTES = 860160, EXP_BYTES = GU_BYTES + DN_
 const int N_NPU_EXP = 244, GPU_PER_LAYER = 12;
 const uint64_t LAYER_BYTES = (uint64_t)N_NPU_EXP * EXP_BYTES;
 const int D_ = 6144, FFE_ = 2048;
+// npu_experts 层 bin 源布局 (consolidate_npu_experts.py): [gate|up|down packed i32][gate|up|down scale bf16], 各段内 256 专家平铺
+const uint64_t EXP_P = 6291456, EXP_S = 196608, SEC = 256 * EXP_P, SSEC = 256 * EXP_S, SRC_LAYER_B = 3 * (SEC + SSEC);
 // 合并上传 scratch 布局 (字节偏移): x 由 CPU 预量化 (照搬 qwen qx8_cpu), 上传 [xrep 4 副本][xaux 3 段] 而非 f32 原文
 const int XREP_B = 4 * D_, XAUX_B = (D_ / 128) * 8 * 3 * 4, REPAUX_B = XREP_B + XAUX_B;
 const int UP_XREP = 0, UP_XAUX = XREP_B, UP_TGU = REPAUX_B, UP_TDN = UP_TGU + 64, UP_WV = UP_TDN + 64, UP_TOTAL = UP_WV + 32;
@@ -126,6 +129,7 @@ struct Chip {
     void *d_pfx[2] = {}, *d_pfxa[2] = {}, *d_pfmeta[2] = {}, *d_pfy16[2] = {}; // 按批奇偶双份: 下一批上传/转换与在飞 kernel 重叠
     uint8_t* pf_pin = nullptr; // xpool+meta 上传 staging (pinned)
     uint16_t* pfy_pin = nullptr; // [PF_T][6144] y 回收 (pinned, f16)
+    uint8_t* wpin[2] = {}; // 加载期 repack 输出 staging (pinned, 奇偶双缓冲, 载完释放)
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
     float* y_pin = nullptr; // [D_] partial 回收 (pinned)
     int32_t* f_pin = nullptr; // doorbell 轮询读缓冲 (pinned, 512B)
@@ -136,47 +140,113 @@ bool G_npu_on = false;
 
 void chip_bind(int c) { ck(aclrtSetCurrentContext(G_chips[c].ctx), "SetCurrentContext"); }
 
-// gu 段加载时字节置换: 磁盘 ni4 (每核 64 行 x8 核, repack 固化格式, 权重文件永远不动) -> kernel ni16 (每核独吞一专家, 2 块 x256 行)
-// 同一批 16 行块/scale/W2 只换摆放位置, 逐字节等价; 常量: ni4 spb=8960 scale 区 8192 起, ni16 spb=35840 scale 区 32768 起
-void permute_gu(const uint8_t* src, uint8_t* dst) {
-    const uint64_t GU_CORE = 24ull * 4 * 2240, GU_BLK = 24ull * 16 * 2240;
-    for (int blk = 0; blk < 2; blk++) for (int sp = 0; sp < 24; sp++) {
-        uint8_t* d = dst + (uint64_t)blk * GU_BLK + (uint64_t)sp * 35840;
-        for (int q = 0; q < 4; q++) { // 旧核 blk*4+q 的 4 个 16 行块 -> 新块内 ni16 = q*4..q*4+3
-            const uint8_t* s = src + (uint64_t)(blk * 4 + q) * GU_CORE + (uint64_t)sp * 8960;
-            for (int t = 0; t < 4; t++) memcpy(d + (t * 16 + q * 4) * 512, s + t * 2048, 2048);
-            for (int gi = 0; gi < 2; gi++) {
-                memcpy(d + 32768 + gi * 512 + q * 128, s + 8192 + gi * 128, 128); // scale fp16 [gi][ni][16]
-                memcpy(d + 33792 + gi * 1024 + q * 256, s + 8448 + gi * 256, 256); // W2 f32 [gi][ni][16]
-            }
+// 取自然序 nibble (0..15, 即 q+8) 与 per-128 scale: proj 0 gate [2048][6144], 1 up, 2 down [6144][2048]
+void fill_nat16(const uint32_t* pk, const uint16_t* sc, int kfull, int row0, int col0, int k, int8_t* nat, float* s16) {
+    for (int r = 0; r < 16; r++) {
+        const uint32_t* prow = pk + (uint64_t)(row0 + r) * (kfull / 8) + col0 / 8;
+        for (int w = 0; w < k / 8; w++) {
+            uint32_t v = prow[w];
+            for (int e = 0; e < 8; e++) nat[(size_t)r * k + w * 8 + e] = (int8_t)((v >> (4 * e)) & 0xF);
+        }
+        const uint16_t* srow = sc + (uint64_t)(row0 + r) * (kfull / 128) + col0 / 128;
+        for (int g = 0; g < k / 128; g++) {
+            float sv = Repack::bf2f(srow[g]);
+            for (int j = 0; j < 8; j++) s16[(size_t)r * (k / 16) + g * 8 + j] = sv;
         }
     }
 }
 
-void load_blob(int c, const char* path) { // 单芯权重加载: 按专家对齐 pread -> gu 置换 ni4->ni16 (down 原样) -> pinned -> h2d
-    Chip& ch = G_chips[c];
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", path); _Exit(1); }
-    uint64_t sz = LAYER_BYTES * N_MOE;
-    const uint64_t CH = 24 * EXP_BYTES; // 24 专家/块 ~62MB, 整文件为平铺专家记录可整除切块
-    std::vector<uint8_t> ra(CH);
-    void* buf = nullptr;
-    ck(aclrtMallocHost(&buf, CH), "MallocHost");
-    for (uint64_t off = 0; off < sz; off += CH) {
-        uint64_t len = off + CH <= sz ? CH : sz - off;
-        for (uint64_t got = 0; got < len;) {
-            ssize_t r = pread(fd, ra.data() + got, len - got, off + got);
-            if (r <= 0) { fprintf(stderr, "❌ pread %s\n", path); _Exit(1); }
-            got += r;
+// 打包专家 e 在芯 c 的切片到 out (EXP_BYTES): gu 行切 [c*256, +256), 直接写 kernel ni16 布局 (2 块 x16 ni); down 列切同范围, 每核 3 块 x256 行
+void pack_expert_chip(const uint8_t* lay, int e, int c, uint8_t* out) {
+    auto packed = [&](int proj) { return (const uint32_t*)(lay + (uint64_t)proj * SEC + (uint64_t)e * EXP_P); };
+    auto scale = [&](int proj) { return (const uint16_t*)(lay + 3 * SEC + (uint64_t)proj * SSEC + (uint64_t)e * EXP_S); };
+    int8_t nat[16 * 6144];
+    float s16[16 * 384];
+    const uint64_t GU_BLK = GU_BYTES / 2; // 块 (gate/up 各一) = 24 sp x 35840B
+    for (int blk = 0; blk < 2; blk++)
+        for (int ni = 0; ni < 16; ni++) {
+            fill_nat16(packed(blk), scale(blk), D_, c * 256 + ni * 16, 0, D_, nat, s16);
+            Repack::pack_w8_16rows(D_, 16, ni, nat, s16, out + blk * GU_BLK);
         }
-        for (uint64_t e = 0; e < len / EXP_BYTES; e++) {
-            permute_gu(ra.data() + e * EXP_BYTES, (uint8_t*)buf + e * EXP_BYTES);
-            memcpy((uint8_t*)buf + e * EXP_BYTES + GU_BYTES, ra.data() + e * EXP_BYTES + GU_BYTES, DN_BYTES);
+    uint8_t* dbase = out + GU_BYTES;
+    for (int core = 0; core < 8; core++)
+        for (int b = 0; b < 3; b++)
+            for (int ni = 0; ni < 16; ni++) {
+                fill_nat16(packed(2), scale(2), FFE_, core * 768 + b * 256 + ni * 16, c * 256, 256, nat, s16);
+                Repack::pack_w8_16rows(256, 16, ni, nat, s16, dbase + (core * 3 + b) * 16ull * 2240);
+            }
+}
+
+// 全量权重加载: 逐层 读 layer bin (预取线程) -> 32 线程 pack 成 8 芯 kernel 布局 (奇偶双 pinned) -> 8 线程 h2d (与下层 pack 重叠)
+void load_all(const char* dir) {
+    double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    uint8_t* raw[2];
+    for (int b = 0; b < 2; b++) if (posix_memalign((void**)&raw[b], 4096, SRC_LAYER_B)) { fprintf(stderr, "❌ 源缓冲分配失败\n"); _Exit(1); } // 4K 对齐供 O_DIRECT
+    std::atomic<int> rd_done{-1}, pk_done{-1};
+    std::thread reader([&] {
+        for (int m = 0; m < N_MOE; m++) {
+            while (pk_done.load(std::memory_order_acquire) < m - 2) std::this_thread::yield(); // raw 双缓冲: 等 m-2 层 pack 完才可覆盖
+            char p[512];
+            snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.bin", dir, m + 3);
+            int fd = open(p, O_RDONLY | O_DIRECT); // 绕过 page cache (374GB 流读会反复逐出); 文件/分段大小都是 512 整倍数
+            if (fd < 0) fd = open(p, O_RDONLY); // 文件系统不支持 O_DIRECT 则回退
+            if (fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", p); _Exit(1); }
+            uint8_t* dst = raw[m & 1];
+            std::vector<std::thread> rts;
+            for (int t = 0; t < 8; t++) rts.emplace_back([&, t] {
+                uint64_t a = SRC_LAYER_B * t / 8, b = SRC_LAYER_B * (t + 1) / 8;
+                for (uint64_t got = a; got < b;) {
+                    ssize_t r = pread(fd, dst + got, b - got, got);
+                    if (r <= 0) { fprintf(stderr, "❌ pread layer_%02d\n", m + 3); _Exit(1); }
+                    got += r;
+                }
+            });
+            for (auto& t2 : rts) t2.join();
+            close(fd);
+            rd_done.store(m, std::memory_order_release);
         }
-        ck(aclrtMemcpy((char*)ch.d_w + off, len, buf, len, ACL_MEMCPY_HOST_TO_DEVICE), "h2d blob");
+    });
+    std::vector<std::thread> h2d; // 在飞 h2d 线程 (1/4 层块粒度, 与后续 pack 重叠)
+    for (int m = 0; m < N_MOE; m++) {
+        while (rd_done.load(std::memory_order_acquire) < m) std::this_thread::yield();
+        for (auto& t2 : h2d) t2.join(); // 等 m-1 层 h2d 完 (m+1 层 pack 复用其 pinned 奇偶)
+        h2d.clear();
+        const uint8_t* src = raw[m & 1];
+        const int CHUNK = N_NPU_EXP / 4; // 61 专家/块: pack 完一块立即起该块 h2d, 与下一块 pack 重叠
+        for (int k0 = 0; k0 < N_NPU_EXP; k0 += CHUNK) {
+            std::atomic<int> next{GPU_PER_LAYER + k0}; // 专家 0..GPU_PER_LAYER-1 留 GPU
+            std::vector<std::thread> pk;
+            for (int t = 0; t < 32; t++) pk.emplace_back([&] {
+                while (true) {
+                    int e = next.fetch_add(1);
+                    if (e >= GPU_PER_LAYER + k0 + CHUNK) break;
+                    for (int c = 0; c < NCHIP; c++) pack_expert_chip(src, e, c, G_chips[c].wpin[m & 1] + (uint64_t)(e - GPU_PER_LAYER) * EXP_BYTES);
+                }
+            });
+            for (auto& t2 : pk) t2.join();
+            for (int c = 0; c < NCHIP; c++) h2d.emplace_back([c, m, k0, CHUNK] {
+                Chip& ch = G_chips[c];
+                uint64_t off = (uint64_t)k0 * EXP_BYTES, len = (uint64_t)CHUNK * EXP_BYTES;
+                ck(aclrtSetCurrentContext(ch.ctx), "load ctx");
+                ck(aclrtMemcpy((char*)ch.d_w + (uint64_t)m * LAYER_BYTES + off, len, ch.wpin[m & 1] + off, len, ACL_MEMCPY_HOST_TO_DEVICE), "h2d layer");
+            });
+        }
+        pk_done.store(m, std::memory_order_release);
     }
-    aclrtFreeHost(buf);
-    close(fd);
+    for (auto& t2 : h2d) t2.join();
+    reader.join();
+    free(raw[0]);
+    free(raw[1]);
+    std::vector<std::thread> fts; // 加载期 pinned staging 释放 (需各自 context)
+    for (int c = 0; c < NCHIP; c++) fts.emplace_back([c] {
+        ck(aclrtSetCurrentContext(G_chips[c].ctx), "free ctx");
+        aclrtFreeHost(G_chips[c].wpin[0]);
+        aclrtFreeHost(G_chips[c].wpin[1]);
+        G_chips[c].wpin[0] = G_chips[c].wpin[1] = nullptr;
+    });
+    for (auto& t2 : fts) t2.join();
+    double t1 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+    fprintf(stderr, "ℹ️ NPU 权重加载+repack 完成 (%.1fGB 源 -> 8 芯 x %.1fGB, %.1fs)\n", SRC_LAYER_B * N_MOE / 1e9, LAYER_BYTES * N_MOE / 1e9, t1 - t0);
 }
 
 void init(const char* dir) {
@@ -184,7 +254,7 @@ void init(const char* dir) {
     double t0 = (double)clock() / CLOCKS_PER_SEC;
     (void)t0;
     std::vector<std::thread> ths;
-    for (int c = 0; c < NCHIP; c++) ths.emplace_back([c, dir] {
+    for (int c = 0; c < NCHIP; c++) ths.emplace_back([c] {
         Chip& ch = G_chips[c];
         ck(aclrtSetDevice(c), "SetDevice");
         ck(aclrtCreateContext(&ch.ctx, c), "CreateContext");
@@ -221,12 +291,11 @@ void init(const char* dir) {
         ck(aclrtMallocHost((void**)&ch.pin, UP_TOTAL), "MallocHost pin");
         ck(aclrtMallocHost((void**)&ch.y_pin, D_ * 4), "MallocHost y");
         ck(aclrtMallocHost((void**)&ch.f_pin, 512), "MallocHost flag");
-        char p[512];
-        snprintf(p, sizeof(p), "%s/npu_packed/chip%d.bin", dir, c);
-        load_blob(c, p);
-        fprintf(stderr, "ℹ️ NPU %d 权重加载完成 (%.1fGB)\n", c, LAYER_BYTES * N_MOE / 1e9);
+        ck(aclrtMallocHost((void**)&ch.wpin[0], LAYER_BYTES), "MallocHost w0");
+        ck(aclrtMallocHost((void**)&ch.wpin[1], LAYER_BYTES), "MallocHost w1");
     });
     for (auto& t : ths) t.join();
+    load_all(dir);
     G_npu_on = true;
 }
 
