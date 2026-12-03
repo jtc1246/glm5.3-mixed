@@ -1,9 +1,18 @@
 cmake_minimum_required(VERSION 3.20)
 project(glm LANGUAGES C CXX)
 # CANN 强制 glibc 动态链接 (同 qwen_npu), 整个引擎 (CUDA+NPU) 单一 libglm.so, RPATH 自带依赖
+option(GLM_NO_NPU "无 CANN 纯 GPU 编译 (盘上流式专家, 移植/测试用)" OFF)
+option(GLM_NPU_NET "无 CANN 编译, NPU 走 TCP 远程后端 (tests/npu_server, 跨机测试用)" OFF)
+option(GLM_NPU_SERVER "附带编译 tests/npu_server (本地 NPU 服务, 需 CANN)" OFF)
+set(GLM_CUDA_ARCH "120" CACHE STRING "CUDA sm 架构号")
 set(CANN_HOME "$ENV{CANN_HOME}")
-if(NOT CANN_HOME)
-    message(FATAL_ERROR "❌ 需要设置环境变量 CANN_HOME")
+if(GLM_NPU_NET)
+    set(GLM_NO_CANN 1)
+elseif(GLM_NO_NPU)
+    set(GLM_NO_CANN 1)
+endif()
+if(NOT CANN_HOME AND NOT GLM_NO_CANN)
+    message(FATAL_ERROR "❌ 需要设置环境变量 CANN_HOME (或 -DGLM_NO_NPU=1 / -DGLM_NPU_NET=1 编译无 CANN 版)")
 endif()
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -11,19 +20,21 @@ if(NOT CMAKE_BUILD_TYPE)
     set(CMAKE_BUILD_TYPE Release)
 endif()
 set(CMAKE_CXX_FLAGS_RELEASE "-O3")
+if(NOT GLM_NO_CANN)
 set(ASCEND_CANN_PACKAGE_PATH "${CANN_HOME}" CACHE STRING "CANN installation directory")
 set(SOC_VERSION "Ascend310P3" CACHE STRING "Target Ascend SoC")
 set(RUN_MODE "npu")
 set(ASCEND_KERNEL_LAUNCH_ONLY ON)
 include("${CANN_HOME}/x86_64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake")
 ascendc_library(glm_npu_kernels STATIC kernels_glm_npu.cpp)
+endif()
 find_program(NVCC nvcc REQUIRED)
 get_filename_component(CUDA_ROOT "${NVCC}" DIRECTORY)
 set(CUDA_INC "${CUDA_ROOT}/../targets/x86_64-linux/include")
 set(FATBIN "${CMAKE_BINARY_DIR}/kernels.fatbin")
 add_custom_command(
     OUTPUT ${FATBIN}
-    COMMAND ${NVCC} -fatbin -O3 -std=c++17 -ccbin /usr/bin/g++ -gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120 -o ${FATBIN} ${CMAKE_SOURCE_DIR}/kernels.cu
+    COMMAND ${NVCC} -fatbin -O3 -std=c++17 -ccbin /usr/bin/g++ -gencode arch=compute_${GLM_CUDA_ARCH},code=sm_${GLM_CUDA_ARCH} -gencode arch=compute_${GLM_CUDA_ARCH},code=compute_${GLM_CUDA_ARCH} -o ${FATBIN} ${CMAKE_SOURCE_DIR}/kernels.cu
     DEPENDS ${CMAKE_SOURCE_DIR}/kernels.cu
     VERBATIM)
 add_compile_options(-Wall)
@@ -56,12 +67,28 @@ add_library(glm SHARED glm.cpp)
 if(WAMR_LIB)
     target_compile_definitions(glm PRIVATE GLM_WAMR=1)
 endif()
-target_include_directories(glm PRIVATE ${CUDA_INC} "${CANN_HOME}/x86_64-linux/include")
 target_compile_definitions(glm PRIVATE FATBIN_PATH="${FATBIN}")
 target_compile_options(glm PRIVATE -mavx2 -mf16c)
 set_source_files_properties(glm.cpp PROPERTIES OBJECT_DEPENDS ${FATBIN})
+if(EXISTS /usr/lib64/libcuda.so.1) # 本机在 /usr/lib64, ubuntu 系在 /usr/lib/x86_64-linux-gnu
+    set(LIBCUDA /usr/lib64/libcuda.so.1)
+elseif(EXISTS /usr/lib/x86_64-linux-gnu/libcuda.so.1)
+    set(LIBCUDA /usr/lib/x86_64-linux-gnu/libcuda.so.1)
+else()
+    message(FATAL_ERROR "❌ 找不到 libcuda.so.1")
+endif()
+if(GLM_NO_CANN)
+if(GLM_NPU_NET)
+target_compile_definitions(glm PRIVATE GLM_NPU_NET=1)
+else()
+target_compile_definitions(glm PRIVATE GLM_NO_NPU=1)
+endif()
+target_include_directories(glm PRIVATE ${CUDA_INC})
+target_link_libraries(glm PRIVATE ${WAMR_LIB} pthread ${LIBCUDA})
+else()
+target_include_directories(glm PRIVATE ${CUDA_INC} "${CANN_HOME}/x86_64-linux/include")
 target_link_directories(glm PRIVATE "${CANN_HOME}/x86_64-linux/lib64")
-target_link_libraries(glm PRIVATE glm_npu_kernels ${WAMR_LIB} ascendcl pthread /usr/lib64/libcuda.so.1)
+target_link_libraries(glm PRIVATE glm_npu_kernels ${WAMR_LIB} ascendcl pthread ${LIBCUDA})
 target_link_options(glm PRIVATE
     -Wl,-rpath,${CANN_HOME}/x86_64-linux/lib64
     -Wl,-rpath,/usr/local/Ascend/driver/lib64/driver
@@ -69,3 +96,18 @@ target_link_options(glm PRIVATE
     -Wl,-rpath-link,${CANN_HOME}/x86_64-linux/lib64
     -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/driver
     -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/common)
+endif()
+if(GLM_NPU_SERVER AND NOT GLM_NO_CANN) # 本地 NPU 服务 (远程 GLM_NPU_NET 引擎的后端)
+add_executable(npu_server ${CMAKE_SOURCE_DIR}/../tests/npu_server.cpp)
+target_compile_options(npu_server PRIVATE -mavx2 -mf16c)
+target_include_directories(npu_server PRIVATE "${CANN_HOME}/x86_64-linux/include")
+target_link_directories(npu_server PRIVATE "${CANN_HOME}/x86_64-linux/lib64")
+target_link_libraries(npu_server PRIVATE glm_npu_kernels ascendcl pthread)
+target_link_options(npu_server PRIVATE
+    -Wl,-rpath,${CANN_HOME}/x86_64-linux/lib64
+    -Wl,-rpath,/usr/local/Ascend/driver/lib64/driver
+    -Wl,-rpath,/usr/local/Ascend/driver/lib64/common
+    -Wl,-rpath-link,${CANN_HOME}/x86_64-linux/lib64
+    -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/driver
+    -Wl,-rpath-link,/usr/local/Ascend/driver/lib64/common)
+endif()

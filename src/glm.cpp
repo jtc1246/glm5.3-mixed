@@ -17,7 +17,13 @@
 #include <vector>
 #include "cu.h"
 #include "cache.h"
+#if defined(GLM_NO_NPU)
+#include "npu_stub.h"
+#elif defined(GLM_NPU_NET)
+#include "npu_net.h"
+#else
 #include "npu.h"
+#endif
 #include "wasm_sampler.h"
 
 using std::string;
@@ -211,6 +217,7 @@ CUdeviceptr load_bin(const string& name, uint64_t expect) { // 多线程 pread -
 
 const uint64_t EXP_SLOT = 3 * EXP_P + 3 * EXP_S;
 
+#ifndef GLM_NO_NPU
 void load_resident() { // GPU 驻留专家: 每层前 12 个, 从 layer bin 读入显存 (17.5GB)
     G_resident = Cu::alloc((uint64_t)(N_LAYER - N_DENSE) * 12 * EXP_SLOT);
     std::atomic<int> next{0};
@@ -246,6 +253,7 @@ void load_resident() { // GPU 驻留专家: 每层前 12 个, 从 layer bin 读�
     for (auto& t : ths) t.join();
     fprintf(stderr, "ℹ️ GPU 驻留专家加载完成 %.1fGB (%.1fs)\n", (uint64_t)(N_LAYER - N_DENSE) * 12 * EXP_SLOT / 1e9, now_s() - t0);
 }
+#endif
 
 // ---- 专家读取: 8 线程各读一个专家的 6 段进 pinned, 布局 [slot][gate_p|up_p|down_p|gate_s|up_s|down_s] ----
 
@@ -982,12 +990,16 @@ void glm_init(const char* dir, int gpu) {
     G_prof_lv = getenv("GLM_PROF") ? atoi(getenv("GLM_PROF")) : 0;
     G_attn_mma = getenv("GLM_ATTN_MMA") ? atoi(getenv("GLM_ATTN_MMA")) : 1;
     G_prof_on = G_prof_lv > 0;
+#ifdef GLM_NO_NPU
+    fprintf(stderr, "⚠️ GLM_NO_NPU 编译版, 强制盘上流式专家\n");
+#else
     const char* nv = getenv("GLM_NPU");
     if (!nv || atoi(nv) != 0) {
         load_resident();
         Npu::init(G_dir.c_str());
         Npu::start_workers();
     } else fprintf(stderr, "⚠️ GLM_NPU=0, 回退盘上流式专家\n");
+#endif
     Cu::use();
     Cu::sync();
     const char* ge = getenv("GLM_GRAPH");
@@ -1437,6 +1449,22 @@ void glm_dbg_idxcache(int slot, int t0, int n, uint8_t* out) { // indexer key ca
     Cu::d2h(out, G_idxc + ((uint64_t)slot * G_ctx + t0) * IDX_HD, (uint64_t)n * IDX_HD);
 }
 
+// KV 状态整段导出/导入 (跨机传 KV 用): 布局 [78 层 量化值 n*576][78 层 scale n*36][21 槽 idx n*128], import 后 G_pos = n
+uint64_t glm_dbg_kv_bytes(int n) { return (uint64_t)N_LAYER * n * (KV_DIM + (KV_DIM / 32) * 2) + (uint64_t)N_IDX * n * IDX_HD; }
+void glm_dbg_kv_export(int n, uint8_t* out) {
+    Cu::use();
+    for (int L = 0; L < N_LAYER; L++, out += (uint64_t)n * KV_DIM) Cu::d2h(out, G_cache + (uint64_t)L * G_ctx * KV_DIM, (uint64_t)n * KV_DIM);
+    for (int L = 0; L < N_LAYER; L++, out += (uint64_t)n * 36) Cu::d2h(out, G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2, (uint64_t)n * 36);
+    for (int s = 0; s < N_IDX; s++, out += (uint64_t)n * IDX_HD) Cu::d2h(out, G_idxc + (uint64_t)s * G_ctx * IDX_HD, (uint64_t)n * IDX_HD);
+}
+void glm_dbg_kv_import(int n, const uint8_t* in) {
+    Cu::use();
+    for (int L = 0; L < N_LAYER; L++, in += (uint64_t)n * KV_DIM) Cu::h2d(G_cache + (uint64_t)L * G_ctx * KV_DIM, in, (uint64_t)n * KV_DIM);
+    for (int L = 0; L < N_LAYER; L++, in += (uint64_t)n * 36) Cu::h2d(G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2, in, (uint64_t)n * 36);
+    for (int s = 0; s < N_IDX; s++, in += (uint64_t)n * IDX_HD) Cu::h2d(G_idxc + (uint64_t)s * G_ctx * IDX_HD, in, (uint64_t)n * IDX_HD);
+    G_pos = n;
+}
+
 void glm_dbg_dsa(uint16_t* qh, float* w32, float* scores, int n_scores, int* sel, uint32_t* st) { // 最近一个 indexer 层的中间量 (配合 glm_dbg_step 控制停在哪层)
     Cu::use();
     if (qh) Cu::d2h(qh, G_iqh, IDX_NH * IDX_HD * 2);
@@ -1455,6 +1483,7 @@ void glm_bench_pos(int pos) { // 压测: 伪造已有 ctx (KV 填常数, indexer
     G_pos = pos;
 }
 
+#if !defined(GLM_NO_NPU) && !defined(GLM_NPU_NET)
 void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0 真实权重): 每 kernel 单价 + 生产路径整链时延
     Npu::chip_bind(chip);
     Npu::Chip& ch = Npu::G_chips[chip];
@@ -1546,6 +1575,7 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xu8, const floa
     Npu::ck(aclrtSynchronizeStream(ch.st), "pf dbg sync");
     Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");
 }
+#endif
 
 // indexer 打分 kernel 单元测试接口: kc [n][128] fp8 字节, qh [nq][32][128] f16, w32 [nq][32] f32 -> out [nq][n] f32 (要求 n > 2048, nq <= 16)
 void glm_idx_dbg(int n, int nq, const uint8_t* kc, const uint16_t* qh, const float* w32, float* out) {
@@ -1570,6 +1600,7 @@ void glm_idx_dbg(int n, int nq, const uint8_t* kc, const uint16_t* qh, const flo
     Cu::d2h(out, d_out, (uint64_t)nq * n * 4);
 }
 
+#if !defined(GLM_NO_NPU) && !defined(GLM_NPU_NET)
 void glm_npu_pf_scr(int chip, uint64_t off, uint64_t n, uint8_t* out) { // 读 prefill scratch (xp/hp/yg 分段核对用)
     Npu::chip_bind(chip);
     Npu::ck(aclrtMemcpy(out, n, (char*)Npu::G_chips[chip].d_pfscr + off, n, ACL_MEMCPY_DEVICE_TO_HOST), "pf scr");
@@ -1588,5 +1619,6 @@ void glm_npu_dbg(int chip, int m, const int* slots, const float* wv, const float
     Npu::ck(aclrtMemcpy(yall_out, 8 * 512 * 4, ch.d_yall, 8 * 512 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "dbg yall");
     Npu::ck(aclrtMemcpy(hall_out, 2048 * 4, ch.d_hall, 2048 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "dbg hall");
 }
+#endif
 
 } // extern "C"
