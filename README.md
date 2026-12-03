@@ -4,6 +4,36 @@ GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专�
 
 当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~31ms/token (33 tok/s)**, 256k 32.3ms, **1M 34.3ms (29 tok/s)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU **W4A8** 两阶段 i8xi8 mmad, 与 decode 量化语义数学恒等) **20k 整段 504 tok/s, 1M 深度 280 tok/s**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 [docs/impl.md](docs/impl.md), 版本历史见 [notes/opt_history.md](notes/opt_history.md))。
 
+## 性能测试
+
+测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端只用标准库计时, 服务端代码零改动), commit `32294b4`, 服务默认采样 (thinking 开, effort max, seed 固定), 问题设计为连续书写整数 (模型会一直续写不停)。
+
+输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开; ≥1024 的上下文由磁盘前缀缓存命中还原 (960k 的还原加载仅 ~7s):
+
+| 上下文 | 输出 token 数 | decode 速度 |
+|---|---|---|
+| 64 | 64 / 256 / 1024 | 33.2 / 32.9 / 32.9 tok/s |
+| 1024 | 64 / 256 / 1024 | 32.7 / 32.8 / 32.7 tok/s |
+| 4096 | 1024 | 31.7 tok/s |
+| 16384 | 1024 | 31.5 tok/s |
+| 65536 | 1024 | 31.4 tok/s |
+| 256k | 1024 | 30.9 tok/s |
+| 512k | 1024 | 30.2 tok/s |
+| 960k | 1024 | 29.1 tok/s |
+
+首 token 延迟 (现场 prefill; 请求体大头先发好、最后 1 字节发出时开始计时, 到收到第一个输出 token, 取 3 次中位; 输入规格故意取不到 1024 整数倍, 避免多出一个小 chunk):
+
+| 输入 token 数 | 首 token 延迟 | 折合 tok/s (整段平均) |
+|---|---|---|
+| 960 | 2.90s | 331 |
+| 4000 | 8.04s | 497 |
+| 8150 | 16.57s | 492 |
+| 16300 | 33.52s | 486 |
+
+输入 (prefill): 960 条恰好 1024 token 的 user 消息, 单个请求从空上下文一路 prefill 到 960k (983051 token 共 2593s, 平均 379 tok/s); 每条消息边界即一个前缀缓存点, 下图每个 chunk 对 (2048 token) 的速度取自各缓存点文件的落盘时刻, 原始计时数据在 [resources/pf_curve_960k.json](resources/pf_curve_960k.json):
+
+![GLM-5.3 prefill 速度曲线 (0→960k)](resources/pf_curve_960k.png)
+
 ## 用法
 
 OpenAI 兼容服务 (推荐, 详见 [docs/server.md](docs/server.md)):
