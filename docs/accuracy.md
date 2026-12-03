@@ -1,6 +1,6 @@
 # 精度验证: 与在线 API 的输出概率对比
 
-2026-12-03。把同一上下文喂给本引擎和两家在线 GLM 5.3 API, 逐位置对比 top-20 概率分布。结论: **本引擎与任一家 API 的差异, 与两家 API 互相的差异、以及单家自身的请求间噪声在同一水平 (约 1.3 倍噪声地板), 无法区分**。原始记录在 [resources/records/](../resources/records/) (文件清单见文末)。
+2026-12-03。把同一上下文喂给本引擎和两家在线 GLM 5.3 API, 逐位置对比 top-20 概率分布。结论: **本引擎与任一家 API 的差异, 与两家 API 互相的差异、以及单家自身的请求间噪声在同一水平 (约 1.3 倍噪声地板), 无法区分; 264 / 1518 / 9992 token 三个深度下同样成立, 无深度相关退化**。原始记录在 [resources/records/](../resources/records/) (文件清单见文末)。
 
 ## 1. 在线 API 情况
 
@@ -19,6 +19,7 @@ OpenRouter 上 `z-ai/glm-5.3` 的 ~25 家 provider 全部实测, 真正返回 lo
 
 - 历史 assistant 的 reasoning_content 会被两家按模板拼进上下文 (prompt_tokens 可验证), 历史因此完全可控; 但 few-shot 减到 3 轮、或最终问题换成数数/复读等稍长任务, Alibaba 就会重新思考, 配方失效
 - 每个 case 用全新随机数字, 天然 cached_tokens=0 (请求带 `"usage": {"include": true}` 验证); 命中率 4 发 3 中
+- 同配方可直接放大: 39 轮 (1518 token) 和 262 轮 (9992 token) 在本地和两家 API 上同样全部锁定 (先本地贪心验证通过, 再打 API 一次通过)
 - 所有请求通过 python ssl socket 直连 openrouter.ai 发送, 在 SSL 层逐字节录制解密后的 HTTP 双向原始流 (即 records 里的 *_send.bin / *_recv.bin)
 
 ## 3. 本地复现
@@ -46,6 +47,22 @@ case `1+1= 9+7= 2+2= 9+5= 9+1=` (records 里 s001/s002): 本地贪心 12/12 位�
 - 系统性差异: Alibaba 的尾部整条曲线比 Cohere/本地高 ~1.5-2 nats (尾部总质量 ~7 倍), 本地曲线介于两家之间、偏 Cohere; top-20 之外的剩余质量仅 1e-6~1e-4
 - 本地独有 (API 都不报的位置): 首个思考 token "ok" 是唯一真正软的分布 (P=74.7%), </think> P=90.5%, <|user|> P=99.91%
 
+### 长上下文 (1518 / 9992 token)
+
+放大的两个 case 本地贪心同样 12/12 一致, 选中 token Δlogprob ≤0.0018; 尾部 TV (去 top-1, 各 9 个正文位置):
+
+| prompt 深度 | Alibaba↔Cohere | 本地↔Alibaba | 本地↔Cohere |
+|---|---|---|---|
+| 264 | 0.271 | 0.249 | 0.298 |
+| 1518 | 0.278 | 0.219 | 0.277 |
+| 9992 | 0.315 | 0.208 | 0.232 |
+
+深度增大, 本地与 API 的距离不升反降 — prefill 链路 (chunk 流水 / DSA / Q8_0 KV) 在深上下文没有可见的误差积累; 9992 时本地同时比两家 API 更接近它们各自 (居中), 而两家互相的距离反而略微变大。
+
+### 本地缓存影响排除
+
+本地三组对比全部用冷 prefill 复跑: 用 glm.cache_plan 算出 prompt 全部缓存点的 key、删除缓存目录里对应的点 (264/1518/9992 各 15/81/527 个) 后重跑, usage 确认 cached_tokens=0。结果与缓存命中时**逐 bit 一致** (含每步 top-32 全部值) — 磁盘前缀缓存对数值零影响的实证。records 里的本地输出即 cached=0 版本。
+
 ## 5. 原始记录 (resources/records/)
 
 所有 *_send.bin 里的 OpenRouter API key 已替换为等长的 `*`; TLS keylog 未入库。
@@ -55,4 +72,5 @@ case `1+1= 9+7= 2+2= 9+5= 9+1=` (records 里 s001/s002): 本地贪心 12/12 位�
 | s001_alibaba_{send,recv}.bin, s002_cohere_{send,recv}.bin | case#1 (cached=0) 两家请求的解密原始 HTTP 字节流: send 是完整请求 (messages 在 body 里), recv 是原始 chunked 响应 (含逐位置 top-20 logprobs); 另两个达标 case 未入库 |
 | locked_case.json | 另一个锁定 case (最终问题 `4+5= 1+7= 2+4= 6+9= 3+5=`) 首次运行 (cached=0) 的完整请求 messages 与两家原始响应 (未经 TCP 录制); 确定性/噪声结论的三次运行以它为基准 |
 | alibaba_nocache_recv.bin | 上述 case 约 25 分钟后重放的 Alibaba 原始响应 (cached=0), top-20 与首次逐 bit 一致 (确定性证据); 缓存命中的重放录制未入库 |
-| local_cmp_result.json | 本地 teacher-forcing 输出: 强制序列, 每步 forced/argmax token、forced logprob、max、logsumexp、top-32 (id, logprob) |
+| long_{1500tok,10k}_{ali,coh}_{send,recv}.bin | 1518 / 9992 token case (cached=0) 两家请求的原始字节流 |
+| local_results.json | 本地冷 prefill (cached_tokens=0) 的 teacher-forcing 输出, 3 个 case (264/1518/9992): 每步 forced/argmax token、forced logprob、max、logsumexp、top-32 (id, logprob), 含 usage |
