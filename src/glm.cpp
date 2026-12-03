@@ -1281,7 +1281,7 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
     bool wasm = !G_gen_wasm.empty();
     if (wasm) { // 自定义采样: 新实例 + sampler_init; 失败则不 prefill, 本请求没有任何 token
         G_wasm_loaded = true;
-        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think != 0)) {
+        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think != 0, G_ga.max_new)) {
             snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
             return;
         }
@@ -1314,6 +1314,10 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
             G_gq.push_back(t);
         }
         G_gq_cv.notify_all();
+        if (wasm && WasmSampler::pending_error()) { // 本 token 的输出超额被截断: token 已照常入队, 到此以出错结束
+            snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::pending_error());
+            break;
+        }
         if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
         glm_step(t, G_gen_lg.data());
         Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
@@ -1381,6 +1385,10 @@ int glm_next(int* buf, int cap) {
 void glm_cancel() { G_gen_cancel.store(1); }
 
 const char* glm_gen_error() { return G_gen_err; } // 生成结束 (glm_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
+
+int64_t glm_wasm_out(int idx, uint8_t* dst) { // 自定义采样的输出: 第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token), 返回字节数并拷到 dst (容量至少 4MB); 还没产生返回 -1
+    return WasmSampler::out_get((uint32_t)idx, dst);
+}
 
 // 专家记录 (log_experts): 缓冲按 [token][75 moe 层][8 个 uint8 专家 id] 排列, 从 start (命中位置) 起每个算过前向的 token 一条
 // bytes 在生成结束后读; ptr/start 在 prefill 完成后 (第一个 token 已出) 即可读输入部分, 缓冲在下一次 glm_generate 前有效

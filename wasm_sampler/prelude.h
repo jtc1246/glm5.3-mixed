@@ -59,19 +59,33 @@ inline float gs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格�
     return __builtin_bit_cast(float, f);
 }
 
+const int GS_OUT_CAP = 4 << 20; // 自定义输出缓冲 4MB (额度之外的硬上限)
+
 // 用户实现:
 // sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
-// sample: 每步调用一次, data 是本步的 GS_VOCAB 个 logits (fp16 二进制, 小端), 返回本步的 token
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len);
-int sample(void* data);
+// sample: 每步调用一次, data 是本步的 GS_VOCAB 个 logits (float32 原始输出, 小端), 返回本步的 token
+// out / out_len: 自定义输出 (二进制, 服务端 base64 返回给客户端): 往 out 写数据并把字节数写进 out_len (每次调用前被清零, 不写就是没有输出)
+// 额度: sampler_init 1MB, 之后每个 token 2*(GS_VOCAB+1000) 字节, 没用完的累积; 单次写入超过剩余额度或 4MB 缓冲, 本请求报错
+void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+int sample(void* data, void* out, int& out_len);
 
-uint16_t gs_logits[GS_VOCAB];
+float gs_logits[GS_VOCAB];
+uint8_t gs_output[GS_OUT_CAP];
+int gs_output_len;
 
 extern "C" {
-__attribute__((export_name("gs_logits_ptr"))) uint16_t* gs_logits_ptr() { return gs_logits; }
+__attribute__((export_name("gs_logits_ptr"))) float* gs_logits_ptr() { return gs_logits; }
+__attribute__((export_name("gs_output_ptr"))) uint8_t* gs_output_ptr() { return gs_output; }
+__attribute__((export_name("gs_output_len_ptr"))) int* gs_output_len_ptr() { return &gs_output_len; }
 __attribute__((export_name("gs_alloc"))) void* gs_alloc(uint32_t n) { return malloc(n); } // 服务端用它在线性内存里放 custom_data
-__attribute__((export_name("gs_init"))) void gs_init(int thinking, void* p, uint64_t n) { sampler_init(thinking != 0, p, n); }
-__attribute__((export_name("gs_sample"))) int gs_sample() { return sample(gs_logits); }
+__attribute__((export_name("gs_init"))) void gs_init(int thinking, void* p, uint64_t n) {
+    gs_output_len = 0; // 每次调用前清零, 不残留上一次的
+    sampler_init(thinking != 0, p, n, gs_output, gs_output_len);
+}
+__attribute__((export_name("gs_sample"))) int gs_sample() {
+    gs_output_len = 0;
+    return sample(gs_logits, gs_output, gs_output_len);
+}
 }
 
 #endif

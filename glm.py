@@ -27,6 +27,8 @@ def load(model_dir, gpu=0, cache_dir=None):
     G_lib.glm_next.restype = ctypes.c_int
     G_lib.glm_next.argtypes = [ctypes.c_void_p, ctypes.c_int]
     G_lib.glm_gen_error.restype = ctypes.c_char_p
+    G_lib.glm_wasm_out.argtypes = [ctypes.c_int, ctypes.c_void_p]
+    G_lib.glm_wasm_out.restype = ctypes.c_int64
     G_lib.glm_experts_bytes.restype = ctypes.c_longlong
     G_lib.glm_experts_ptr.restype = ctypes.c_void_p
     G_lib.glm_experts_start.restype = ctypes.c_int
@@ -49,6 +51,11 @@ def cache_plan(ids):
         ks.append(acc.copy().digest())
         s = e
     return (pos, b"".join(hs), b"".join(ks))
+
+
+def wasm_out(idx, buf): # 自定义采样第 idx 次调用 (0 是 sampler_init, i+1 是第 i 个 token) 的输出 (bytes); buf: 至少 4MB 的 ctypes 缓冲; 该次调用的 token 已经从生成器拿到时一定可用
+    n = G_lib.glm_wasm_out(idx, buf)
+    return bytes(buf[:n]) if n >= 0 else None
 
 
 def gen_error(): # 生成结束之后: 自定义采样出错时返回原因字符串, 正常返回 None

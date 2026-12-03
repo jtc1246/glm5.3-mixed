@@ -3,7 +3,7 @@
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 glm_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
 # --cache-dir: 缓存目录 (输出 token 缓存 sqlite; 以后的磁盘前缀缓存也放这里), 不指定则不启用
-import os, sys, json, time, uuid, base64, codecs, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
+import os, sys, json, time, uuid, base64, codecs, ctypes, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import glm
 import glm_tok
@@ -230,14 +230,17 @@ def make_usage(p, n_out): # OpenAI 格式的 usage (生成结束后调用); cach
             "completion_tokens_details": {"cache_written_tokens": w_out}}
 
 
-def generate_tokens(p): # 生成器, 逐个返回 token id; 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
+def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输出 bytes 或 None); 锁内执行; 生成在 C++ 后台线程, 客户端断开时经 generator close 取消
     if len(p["ids"]) >= glm.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
     n = 0
+    wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     for tok in glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
                             wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"]):
         n += 1
-        yield tok
+        if p["wasm"] and n == 1:
+            p["wasm_init_out"] = glm.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
+        yield tok, glm.wasm_out(n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
     err = glm.gen_error() # 自定义采样出错时生成提前结束: 非流式 400, 流式在已发出的 token 后发 error 事件
     if err is not None:
         raise BadRequest(f"自定义采样出错 (已生成 {n} 个 token): {err}")
@@ -355,11 +358,13 @@ class Handler(BaseHTTPRequestHandler):
 
     def handle_normal(self, p, rid):
         dec = Decoder(p["thinking"])
-        n_out, last = 0, None
-        for tok in generate_tokens(p):
+        n_out, last, souts = 0, None, []
+        for tok, sout in generate_tokens(p):
             n_out += 1
             last = tok
             dec.push(tok)
+            if p["wasm"]:
+                souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec)
         msg = {"role": "assistant", "content": dec.content}
@@ -372,6 +377,9 @@ class Handler(BaseHTTPRequestHandler):
         }
         if p["log_experts"]: # [token][75 层][8 个 uint8 专家 id], 从 start 位置起 (命中的没有); 最后一个输出 token 没做前向, 不在其中
             out["experts"] = {"start": glm.experts_start(), "data": base64.b64encode(glm.experts_data(0, glm.experts_n())).decode()}
+        if p["wasm"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
+            out["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+            out["sampler_outputs"] = souts
         self.send_json(200, out)
 
     def handle_stream(self, p, rid):
@@ -381,14 +389,19 @@ class Handler(BaseHTTPRequestHandler):
         last, n_out = None, 0
         gen = generate_tokens(p)
         try:
-            for tok in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
+            for tok, sout in gen: # 每个输出 token (含停止 token) 发一次, 没有新增文本时发空串
                 if p["log_experts"] and last is None: # 第一个 token 已出 = prefill 完成, 输入部分的专家记录在第一个 token chunk 之前单独发 (choices 为空)
                     s = glm.experts_start()
                     self.write_sse({**base, "choices": [], "experts": {"start": s, "data": base64.b64encode(glm.experts_data(0, len(p["ids"]) - s)).decode()}})
                 last = tok
                 n_out += 1
                 field, new = dec.push(tok)
-                self.write_sse({**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]})
+                chunk = {**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]}
+                if p["wasm"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
+                    chunk["sampler_output"] = base64.b64encode(sout or b"").decode()
+                    if n_out == 1:
+                        chunk["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
+                self.write_sse(chunk)
         finally:
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
