@@ -1,0 +1,9 @@
+POST /api/v1/chat/completions HTTP/1.1
+Host: openrouter.ai
+Authorization: Bearer *************************************************************************
+Content-Type: application/json
+Content-Length: 1020
+Accept-Encoding: identity
+Connection: close
+
+{"model": "z-ai/glm-5.3", "messages": [{"role": "user", "content": "9+5= 5+4= 9+5= 1+1= 6+6="}, {"role": "assistant", "content": "14 9 14 2 12", "reasoning": "ok"}, {"role": "user", "content": "2+9= 9+5= 7+2= 2+9= 3+7="}, {"role": "assistant", "content": "11 14 9 11 10", "reasoning": "ok"}, {"role": "user", "content": "1+4= 4+1= 9+9= 4+6= 3+5="}, {"role": "assistant", "content": "5 5 18 10 8", "reasoning": "ok"}, {"role": "user", "content": "9+6= 9+3= 7+9= 8+1= 5+1="}, {"role": "assistant", "content": "15 12 16 9 6", "reasoning": "ok"}, {"role": "user", "content": "3+2= 7+8= 1+4= 7+4= 2+2="}, {"role": "assistant", "content": "5 15 5 11 4", "reasoning": "ok"}, {"role": "user", "content": "2+5= 2+8= 6+7= 9+4= 6+7="}, {"role": "assistant", "content": "7 10 13 13 13", "reasoning": "ok"}, {"role": "user", "content": "1+1= 9+7= 2+2= 9+5= 9+1="}], "max_tokens": 60, "temperature": 0, "logprobs": true, "top_logprobs": 20, "usage": {"include": true}, "provider": {"only": ["cohere/nvfp4"], "allow_fallbacks": false}}
