@@ -130,7 +130,7 @@ size_t G_gq_rd = 0;
 bool G_gen_done = true;
 bool G_gen_job = false; // 有待运行的生成任务 (参数在下面的 G_ga / G_gen_toks)
 std::atomic<int> G_gen_cancel{0};
-struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, max_new; } G_ga;
+struct { float temperature, top_p, min_p, presence_penalty; int top_k, think, tools, max_new; } G_ga;
 int G_gen_ncp = 0; // 本次生成的缓存点数 (0 = 不用缓存)
 vector<int> G_gen_cpos; // 缓存点位置
 vector<uint8_t> G_gen_chash, G_gen_ckey; // 各 n*32
@@ -1145,19 +1145,12 @@ int pick_sorted(const int* cand, int n, const double* e, double norm, float top_
     return cand[k < keep ? k : keep - 1];
 }
 
-// 采样: 可采样集合 = 普通文本 [0, 154820); 思考中 (think_ok) 加 </think> (思考中不能直接结束), 否则加三个结束 token (<|endoftext|> <|user|> <|observation|>)
+// 采样: 可采样集合 = (allow_text 时) 普通文本 [0, 154820) + spec 里的 ns 个特殊 token (调用方按思考 / 工具调用状态机给出)
 // 过滤语义与顺序按 HF transformers: presence_penalty (OpenAI 语义) -> temperature -> top_k -> top_p -> min_p, 归一化后抽样
 // 快路径 (引擎刚算完的 logits + 默认参数形态): GPU 已在 graph 里算好文本段 max 和 exp 总和 (k_lstat*), host 只扫一遍维护 top-64 候选 (阈值过滤 + 延迟压缩, 实测 ~0.1ms);
 // 候选质量 >= top_p * 总量时 top_p 边界必在候选内 (实测恒成立), 结果与全量路径一致; 不成立或非默认参数形态走全量路径
-int glm_sample(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
-    const int N_TEXT = 154820, THINK_END = 154842, TOPC = 64, CBUF = 4096;
-    int spec[3], ns = 0; // 允许的非文本 token
-    if (think_ok) spec[ns++] = THINK_END;
-    else {
-        spec[ns++] = 154820;
-        spec[ns++] = 154827;
-        spec[ns++] = 154829;
-    }
+int glm_sample_spec(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, const int* spec, int ns, int allow_text) {
+    const int N_TEXT = 154820, TOPC = 64, CBUF = 4096;
     if (G_swork.empty()) {
         G_swork.resize(VOCAB);
         G_sidx.resize(VOCAB);
@@ -1167,16 +1160,17 @@ int glm_sample(const float* logits, float temperature, int top_k, float top_p, f
         G_spfx.resize(VOCAB);
     }
     if (temperature <= 0 && presence_penalty == 0) { // 贪心 (并列取 id 小的)
-        int best = 0;
-        for (int i = 1; i < N_TEXT; i++)
-            if (logits[i] > logits[best]) best = i;
+        int best = allow_text ? 0 : spec[0];
+        if (allow_text)
+            for (int i = 1; i < N_TEXT; i++)
+                if (logits[i] > logits[best]) best = i;
         for (int j = 0; j < ns; j++)
             if (logits[spec[j]] > logits[best]) best = spec[j];
         return best;
     }
     double* e = G_sprob.data();
     int* cand = G_scand.data();
-    if (logits == G_stat_src && temperature > 0 && 1.0f / temperature == G_stat_itemp && presence_penalty == 0 && top_p < 1.0f && top_k <= TOPC) { // itemp 算式与 glm_generate 完全一致, 否则比不中
+    if (allow_text && logits == G_stat_src && temperature > 0 && 1.0f / temperature == G_stat_itemp && presence_penalty == 0 && top_p < 1.0f && top_k <= TOPC) { // itemp 算式与 glm_generate 完全一致, 否则比不中
         double itemp = 1.0 / temperature;
         float mxt = G_logits_h[VOCAB + 2]; // GPU 统计量 (k_lstat_wb 写的 pinned 尾区)
         double St;
@@ -1233,7 +1227,8 @@ int glm_sample(const float* logits, float temperature, int top_k, float top_p, f
     }
     int* idx = G_sidx.data();
     int m = 0;
-    for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
+    if (allow_text)
+        for (int i = 0; i < N_TEXT; i++) idx[m++] = i;
     for (int j = 0; j < ns; j++) idx[m++] = spec[j];
     if (temperature <= 0) return *std::max_element(idx, idx + m, [&](int a, int b) { return l[a] < l[b]; }); // 带惩罚的贪心, 相同取 id 小的
     if (top_k > 0 && top_k < m) { // top_k 截断 (HF 顺序: 在 top_p 之前)
@@ -1252,27 +1247,35 @@ int glm_sample(const float* logits, float temperature, int top_k, float top_p, f
     return pick_sorted(idx, m, e, sum, top_p, min_p);
 }
 
+int glm_sample(const float* logits, float temperature, int top_k, float top_p, float min_p, float presence_penalty, const int* hist, int n_hist, int think_ok) {
+    // 兼容入口: 思考中 (think_ok) 加 </think> (思考中不能直接结束), 否则加三个结束 token (<|endoftext|> <|user|> <|observation|>)
+    int spec[3], ns = 0;
+    if (think_ok) spec[ns++] = 154842;
+    else {
+        spec[ns++] = 154820;
+        spec[ns++] = 154827;
+        spec[ns++] = 154829;
+    }
+    return glm_sample_spec(logits, temperature, top_k, top_p, min_p, presence_penalty, hist, n_hist, spec, ns, 1);
+}
+
 void glm_seed(uint64_t seed) { G_rng = seed; }
 int glm_ctx() { return G_ctx; }
 
 // 引擎模式 (与 qwen cuda 的队列结构相同, 单序列): glm_generate 把任务交给常驻生成线程 (prefill + decode + 采样), token 写进队列,
 // 每 token 无 python 调用; glm_next 阻塞取一批 (返回 0 = 生成结束且队列已取完); glm_cancel 取消 (prefill 的 chunk 间与 decode 的每 token 处检查)
-int wasm_check(bool ok, int tok, int in_think) { // 自定义采样的结果: 出错或返回值不合法时返回 -1, 原因写在 G_gen_err (可采样集合与内置采样相同)
+int wasm_check(bool ok, int tok, const int* spec, int ns, int allow_text) { // 自定义采样的结果: 出错或返回值不在当前可采样集合 (与内置采样相同, 含思考与工具调用状态机) 时返回 -1, 原因写在 G_gen_err
     if (!ok) {
         snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
         return -1;
     }
-    if (in_think) {
-        if (tok >= 0 && (tok < 154820 || tok == 154842)) return tok;
-        snprintf(G_gen_err, sizeof(G_gen_err), "sample 在思考中返回了不允许的 token %d (思考中只能是普通文本 [0, 154820) 或思考结束 token 154842, 不能直接结束)", tok);
-        return -1;
-    }
-    if (tok == 154842) {
-        snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了思考结束 token %d, 但本次%s", tok, G_ga.think ? "思考已经结束" : "不是 thinking 模式");
-        return -1;
-    }
-    if (tok >= 0 && (tok <= 154820 || tok == 154827 || tok == 154829)) return tok; // <= 154820: 普通文本 + <|endoftext|>
-    snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了不允许的 token %d (只能是普通文本 [0, 154820)、思考中的思考结束 token 154842、或结束 token 154820 / 154827 / 154829)", tok);
+    if (tok >= 0 && tok < 154820 && allow_text) return tok;
+    for (int j = 0; j < ns; j++)
+        if (tok == spec[j]) return tok;
+    char lst[64];
+    int o = 0;
+    for (int j = 0; j < ns; j++) o += snprintf(lst + o, sizeof(lst) - o, "%s%d", j ? " / " : "", spec[j]);
+    snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了不允许的 token %d (当前位置只允许%s特殊 token %s)", tok, allow_text ? "普通文本 [0, 154820) 和" : "", lst);
     return -1;
 }
 
@@ -1281,7 +1284,7 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
     bool wasm = !G_gen_wasm.empty();
     if (wasm) { // 自定义采样: 新实例 + sampler_init; 失败则不 prefill, 本请求没有任何 token
         G_wasm_loaded = true;
-        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think != 0, G_ga.max_new)) {
+        if (!WasmSampler::load(G_gen_wasm.data(), (uint32_t)G_gen_wasm.size(), G_gen_cdata.data(), G_gen_cdata.size(), G_ga.think != 0, G_ga.tools != 0, G_ga.max_new)) {
             snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::error());
             return;
         }
@@ -1298,16 +1301,48 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
     Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_gen_out.clear();
     int in_think = G_ga.think;
+    const int TC = 154843, TCE = 154844, AK = 154847, AKE = 154848, AV = 154849, AVE = 154850; // <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value>
+    int tcs = 0; // 工具调用结构状态: 0 正常, 1 函数名, 2 参数名, 3 刚出 </arg_key>, 4 参数值, 5 刚出 </arg_value>, 6 刚出 </tool_call>
     for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
+        int spec[4], ns = 0, allow_text = 1; // 当前位置的可采样集合 (普通文本 + spec), 按思考与工具调用状态机
+        if (in_think) spec[ns++] = 154842;
+        else if (tcs == 0) {
+            spec[ns++] = 154820;
+            spec[ns++] = 154827;
+            spec[ns++] = 154829;
+            if (G_ga.tools) spec[ns++] = TC;
+        } else if (tcs == 1) {
+            spec[ns++] = AK;
+            spec[ns++] = TCE;
+        } else if (tcs == 2) spec[ns++] = AKE;
+        else if (tcs == 3) {
+            spec[ns++] = AV;
+            allow_text = 0;
+        } else if (tcs == 4) spec[ns++] = AVE;
+        else if (tcs == 5) {
+            spec[ns++] = AK;
+            spec[ns++] = TCE;
+            allow_text = 0;
+        } else {
+            spec[ns++] = TC; // 6: 只能开下一个调用或以 <|observation|> 结束
+            spec[ns++] = 154829;
+            allow_text = 0;
+        }
         int t;
-        if (!wasm) t = glm_sample(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), in_think);
+        if (!wasm) t = glm_sample_spec(G_gen_lg.data(), G_ga.temperature, G_ga.top_k, G_ga.top_p, G_ga.min_p, G_ga.presence_penalty, G_gen_out.data(), (int)G_gen_out.size(), spec, ns, allow_text);
         else { // 自定义采样 (fp16 logits 交给 wasm 的 sample)
             int tok = -1;
             bool ok = WasmSampler::sample(G_gen_lg.data(), tok); // 先算完再传参 (实参求值顺序不定, 不能嵌在调用里)
-            t = wasm_check(ok, tok, in_think);
+            t = wasm_check(ok, tok, spec, ns, allow_text);
             if (t < 0) break; // 出错: 原因已在 G_gen_err, 本请求到此结束 (已输出的 token 保留, 缓存照常收尾)
         }
         if (in_think && t == 154842) in_think = 0;
+        else if (t == TC) tcs = 1;
+        else if (t == AK) tcs = 2;
+        else if (t == AKE) tcs = 3;
+        else if (t == AV) tcs = 4;
+        else if (t == AVE) tcs = 5;
+        else if (t == TCE) tcs = 6;
         G_gen_out.push_back(t);
         {
             std::lock_guard<std::mutex> lk(G_gq_mu);
@@ -1340,9 +1375,10 @@ void gen_loop() { // 常驻生成线程: 每个任务 = 一次完整生成
     }
 }
 
-void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int max_new,
+void glm_generate(const int* toks, int n, float temperature, int top_k, float top_p, float min_p, float presence_penalty, uint64_t seed, int think, int tools, int max_new,
                   int n_cp, const int* cp_pos, const uint8_t* cp_hash, const uint8_t* cp_key, const uint8_t* wasm, int n_wasm, const uint8_t* cdata, uint64_t n_cdata, int log_experts) {
     // n_cp 等是前缀缓存点 plan (glm.py cache_plan), 不用缓存传 0/空
+    // tools: 本请求允许函数调用 (思考结束后可采样 <tool_call>, 之后按状态机约束结构 token)
     // wasm: 自定义采样模块 (n_wasm 字节, 0 表示用内置采样, 此时采样参数和 seed 不起作用), cdata: 交给 sampler_init 的 custom_data; 加载或采样失败时结束生成, 原因见 glm_gen_error
     // log_experts: 记录每个算过的 token 选中的专家, 结束后经 glm_experts_* 读取
     {
@@ -1353,7 +1389,7 @@ void glm_generate(const int* toks, int n, float temperature, int top_k, float to
         G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
         G_pos = 0; // 每次生成都是全新对话 (命中的前缀由 cache_begin 加载并设 G_pos)
         G_gen_toks.assign(toks, toks + n);
-        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, max_new};
+        G_ga = {temperature, top_p, min_p, presence_penalty, top_k, think, tools, max_new};
         G_gen_ncp = n_cp;
         if (n_cp > 0) {
             G_gen_cpos.assign(cp_pos, cp_pos + n_cp);

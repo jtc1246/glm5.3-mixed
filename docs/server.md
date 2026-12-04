@@ -24,7 +24,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]   # 仓库根的 st
 
 ## 2. 请求字段
 
-支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里), `sampler_cpp` / `sampler_data` (自定义采样, 见 [custom_sampler.md](custom_sampler.md), 需要启动时带 `--sampler-rootfs`), `log_experts` (见下)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。
+支持: `messages` (role: system / developer / user / assistant / tool, content 字符串或 text 分段列表), `tools` (函数调用, 见下), `temperature` (只能覆盖这一个采样参数), `seed`, `stream`, `stream_options.include_usage`, `enable_thinking`, `reasoning_effort` (也接受放在 `chat_template_kwargs` 里), `sampler_cpp` / `sampler_data` (自定义采样, 见 [custom_sampler.md](custom_sampler.md), 需要启动时带 `--sampler-rootfs`), `log_experts` (见下)。其余字段忽略。本模型没有多模态输入, content 里的非 text 分段报 400。
 
 ### log_experts (记录选中的专家)
 
@@ -47,13 +47,23 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]   # 仓库根的 st
 - 开 thinking 时回复里 `</think>` 之前的内容在 `reasoning_content`, 之后在 `content`; 多轮时客户端把两个字段原样回传即可精确还原
 - **续写**: 最后一条消息是 assistant 时一定按续写处理, 该轮不闭合 (不加新生成提示), 模型从提交的内容往后继续生成。有 `content` (含空串) 从正文继续 (`reasoning_content` 没提交按空串, token 上与非思考轮次相同; is_thinking=false, 回复只有 `content`); 没有 `content` 只有 `reasoning_content` (含空串) 在思考内继续 (is_thinking=true, 流程与正常生成相同); 两个 key 都没有报 400。此时 `enable_thinking` / none / minimal 被忽略 (全貌由提交内容确定), effort 照常进开头的系统信息 (与原请求一致才能命中缓存)。被续的字段合并成一个续写段, 在开头单独切开分词 (与生成时的边界一致), 照常查输出 token 缓存 (查到就用生成时的 token); 结束后把 已提交部分+生成部分 拼接成整体存回输出 token 缓存。续写 prompt 没有结束位置、不产生新缓存点, 前缀最多命中到上一条消息末尾; 但生成结束时写的输出缓存点覆盖 续写段+生成 整块, 将来回传完整内容可整体命中 (tests/test_continue.py, 并经 usage 实测验证)
 
+### 函数调用 (tools)
+
+- **开关**: `tools` 的存在与否是函数调用的唯一开关 (带了必须是非空的对象列表, 空列表 400; `tool_choice` 等其它控制字段一律忽略)。不带 tools 时生成采样不到 `<tool_call>`, 但历史消息里的函数调用照常渲染
+- **渲染**: tools 定义渲染成紧跟 effort 的独立 `<|system|>` 块 (与官方模板逐字一致, 独立缓存段, 多轮保持 tools 逐字节不变才有缓存); 格式指令里的结构 token 按 id 插入, 工具 JSON 不查输出 token 缓存
+- **采样状态机** (C++, gen_run): 思考结束后才能出 `<tool_call>`; 结构 token 严格按状态约束 — 函数名内只能 文本/`<arg_key>`/`</tool_call>`, `</arg_key>` 后只能 `<arg_value>`, `</arg_value>` 后只能 `<arg_key>`/`</tool_call>` 二选一, `</tool_call>` 后只能 `<tool_call>`/`<|observation|>` 二选一 (带调用的轮次只会以 `<|observation|>` 结束)。格式合法性是硬保证, 解析端不需要容错; 自定义采样 (wasm) 的返回值按同一集合校验, 违反整个请求报错 (`sampler_init` 新增 `is_tool_call_mode` 参数, 状态机自己维护, 见 prelude 的 `GsToolState`)
+- **返回**: 生成顺序 思考(可选) → 正文(可选, 一定在调用之前) → 调用(可连续多个) → `<|observation|>`; `tool_calls` 按 OpenAI 格式 (`id`/`type`/`function.name`/`function.arguments`, arguments 是 JSON 字符串), `finish_reason` 为 `"tool_calls"`。参数值类型按 tools 的 schema 解析: 声明 string / 未声明的原样字符串, 其它类型 json.loads 失败保持字符串; 重复参数名后者覆盖; 函数名/参数名/值都是原文不 strip, 不校验函数是否存在 (客户端的事, 不是 API 错误)。每个调用带 3 个自定义 key: `raw_output` ([函数名, 参数名, 参数值, ...] 原文列表, 奇数长度), `tokenizer_match_version`, `raw_token_ids` (每段的 token); 流式时函数调用段每个 token 发一个空串 content 保活, 攒完整后一次性发一个带 `tool_calls` 的 delta
+- **回传**: 带 tool_calls 的 assistant 后面**必须**紧跟数量相等、顺序一致的 tool 结果 (双方都有 id 时按位置比对, 否则 400); 重建优先级 `raw_token_ids` (版本匹配时逐 token 精确) > `raw_output` (重新分词) > `name`/`arguments` (按模板规则, string 原样其它 tojson)。函数调用相关的文本 (调用段、tool 结果) 一律不查也不写输出 token 缓存 (思考和正文照常)
+- **缓存**: 调用的结构 token 不是消息边界 — 思考+正文+调用整轮直到 `<|observation|>` 是一个缓存段, 一次调用的多个结果共用一个 `<|observation|>` 也是一个段; 结合 raw_token_ids 回传, 多步工具链可逐轮整块命中 (实测精确)
+- 结尾是带 tool_calls 的 assistant 报 400 (函数调用不支持续写); 续写部分思考/正文后模型可以正常发起调用, 但调用本身不支持预填充
+
 ## 3. 分词与 token 拼接 (必须绝对准确)
 
 - `glm_tok.py` 只用标准库, 与 HF tokenizers 逐 token 一致, 验证: tests/test_tok.py (真实文本 1390 万 token + 2 万段随机 + 全码位扫描 + decode 对照, 全部逐 token 相同)
 - 与 qwen 的差异: 无 normalizer (qwen 是 NFC); 预分词正则不同 (`\p{N}{1,3}` 数字最多 3 位一组, 字母分支不含 `\p{M}`); BPE 有 `ignore_merges` (整词在词表中直接用)
 - **Unicode 版本差异表** `glm_tok_uni.py`: python unicodedata (15.1) 与 HF 正则引擎 (更新的 Unicode) 分类不同的码位 (28 个区间, 全是新版 Unicode 新增字符), 由 tests/gen_unicode_diff.py 用 HF 同一正则引擎逐码位探测生成, 以引擎为准。tokenizers 升级后需要重新生成并跑 test_tok.py
 - build_tokens 按 chat_template.jinja 的结构直接拼 token: 控制 token 只按 id 插入, 正文只按文本分词 (**任何文本都不可能产生控制 token**, 防注入; 模板级对拍: tests/test_template.py 与官方 jinja 渲染 + HF 整段编码逐 token 一致)
-- 与官方模板的有意偏差 (与 qwen 相同): assistant 历史正文**不做 strip**, 按 "生成提示 + 模型原样生成的内容" 还原; tool 消息块不做模板里按 tool_call id 的排序 (按消息顺序渲染); 不支持 tools 定义与 assistant 历史里的 tool_calls 字段 (忽略)
+- 与官方模板的有意偏差 (与 qwen 相同): assistant 历史正文**不做 strip**, 按 "生成提示 + 模型原样生成的内容" 还原; tool 消息块不做模板里按 tool_call id 的排序 (按消息顺序渲染, 顺序由请求校验保证); 不支持模板的 tool_reference / defer_loading 响应机制 (defer_loading 的工具只是不进 <tools> 列表)
 
 ## 4. 缓存目录: 输出 token 缓存 + 磁盘前缀缓存
 

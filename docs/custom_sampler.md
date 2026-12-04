@@ -40,11 +40,11 @@
 实现两个函数:
 
 ```cpp
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
 int sample(void* data, void* out, int& out_len);
 ```
 
-- `sampler_init`: 每个请求开始时调用一次。`is_thinking_mode` 是本次是否开了 thinking (开了的话生成从思考中开始); `custom_data` / `custom_data_len` 是 `sampler_data` 解码后的二进制, 整个请求内有效, 不传时是 nullptr / 0
+- `sampler_init`: 每个请求开始时调用一次。`is_thinking_mode` 是本次是否开了 thinking (开了的话生成从思考中开始); `is_tool_call_mode` 是本次是否允许函数调用 (请求带 tools, 思考结束后可返回工具结构 token, 集合按状态机, 见 prelude 的 `GsToolState`, 状态需要自己维护); `custom_data` / `custom_data_len` 是 `sampler_data` 解码后的二进制, 整个请求内有效, 不传时是 nullptr / 0
 - `out` / `out_len`: 自定义输出通道 (返回给客户端, 见上面的响应字段)。`out` 是固定的 4MB 缓冲 (加载时就在, 调用之间不清零), 往里写任意二进制 (可以含 `\0`) 并把字节数写进 `out_len` 即可; `out_len` 每次调用前被清零, 不写就是没有输出。**额度**: `sampler_init` 1MB, 之后每个 token `2 * (GS_VOCAB + 1000)` 字节 (正好够全词表 fp16 概率 + 2000 字节调试信息), 没用完的累积不作废。`sample` 单次写入超过剩余额度 (但没超 4MB 缓冲) 时: 本 token 照常返回, 其输出**截断到剩余额度**, 紧接着本请求以出错结束 (流式在该 token 的 chunk 之后发 error 事件); `sampler_init` 超额度则直接报错 (没有承载它输出的消息)。`out_len` 超过 4MB 缓冲或为负数是**输出本身不合法** (内容无从读取), 该次调用直接失败、token 不返回; 真往缓冲外写则是越界 trap
 - `sample`: 每生成一个 token 调用一次 (包括第一个), `data` 是本步的 `GS_VOCAB` (154880) 个 logits, 每个是 float32 (引擎的原始输出, 小端); 返回本步的 token id
 - 每个请求一个全新的实例: 全局变量从初值开始, 在请求内一直保持, 不跨请求。已经输出了哪些 token、是否还在思考、随机数状态、计数器等都由代码自己用全局变量维护 (服务端不再传入历史)
@@ -99,7 +99,7 @@ def chat(question, sampler_cpp, sampler_data=b"", thinking=False, base="http://1
 // 样例: 贪心
 bool G_think = false; // 还在思考中
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) { G_think = is_thinking_mode; }
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) { G_think = is_thinking_mode; }
 
 int sample(void* data, void* out, int& out_len) {
     const float* h = (const float*)data;
@@ -139,7 +139,7 @@ r = chat("用一句话介绍一下北京。", open("wasm_sampler/examples/top_k.
 bool G_think = false;
 int G_budget = 0, G_n = 0; // 思考 token 上限, 已生成的思考 token 数
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_think = is_thinking_mode;
     if (custom_data_len >= 4) memcpy(&G_budget, custom_data, 4);
 }
@@ -177,7 +177,7 @@ print(r["usage"]["completion_tokens"], r["choices"][0]["message"]["content"]) # 
 const int* G_tok = nullptr;
 uint64_t G_n = 0, G_i = 0;
 
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len) {
     G_tok = (const int*)custom_data;
     G_n = custom_data_len / 4;
 }

@@ -2,7 +2,7 @@
 #define GLM_WASM_SAMPLER_H
 
 // 自定义采样: 请求带来的 wasm (用户 C++ 代码由 server 编译, 接口见 wasm_sampler/prelude.h) 在 WAMR 解释器里执行, 每个请求一个新实例
-// 实例的生命周期: 加载 -> _initialize (全局构造) -> sampler_init(is_thinking, custom_data, len) 一次 -> 每步 sample(fp16 logits) 一次; 下一个请求前卸载
+// 实例的生命周期: 加载 -> _initialize (全局构造) -> sampler_init(is_thinking, is_tool_call, custom_data, len) 一次 -> 每步 sample(fp16 logits) 一次; 下一个请求前卸载
 // 与 qwen_cuda/wasm_sampler.h 的差异: 本 so 是 glibc 编译且单序列, 生成线程 (gen_loop) 是本 so 自己的 std::thread, WAMR 全部调用直接在生成线程执行, 不需要 musl worker/futex
 // 超时是真实墙钟: 看门狗线程到点 wasm_runtime_terminate (需要 WAMR_BUILD_THREAD_MGR, 解释器在分支/调用处停下), 初始化 (全局构造到 sampler_init 返回) 5s, 每次 sample 0.5s;
 // 不用指令计数 (上限是 int, ~21 亿条 ≈ 2s, 放不下 5s); 直线型代码不经过分支检查点, 但函数体大小被 1MB 源码上限约束, 长时间执行必然有循环
@@ -175,7 +175,7 @@ bool collect_out(const char* what, bool is_init) { // 调用结束后收取自�
     return true;
 }
 
-bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, int max_new) {
+bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, bool tools, int max_new) {
     unload_impl();
     uint64_t reserve = QUOTA_INIT + ((uint64_t)max_new + 2) * QUOTA_TOK;
     if (reserve > STORE_MAX) reserve = STORE_MAX;
@@ -226,7 +226,7 @@ bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n
         snprintf(G_err, sizeof(G_err), "custom_data %llu 字节, 超过 wasm32 能放下的大小", (unsigned long long)n_cdata);
         return false;
     }
-    wasm_val_t r[1], a[3];
+    wasm_val_t r[1], a[4];
     uint32_t a_data = 0;
     wd_arm(INIT_TIMEOUT_MS); // 从全局构造到 sampler_init 返回整体限时
     wasm_function_inst_t f_start = wasm_runtime_lookup_function(G_inst, "_initialize"); // reactor 模块: 全局构造函数
@@ -264,9 +264,10 @@ bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n
     }
     if (ok) {
         a[0].kind = WASM_I32, a[0].of.i32 = thinking;
-        a[1].kind = WASM_I32, a[1].of.i32 = (int32_t)a_data; // 没有 custom_data 时为 0 (nullptr)
-        a[2].kind = WASM_I64, a[2].of.i64 = (int64_t)n_cdata;
-        ok = call(f_init, 3, a, nullptr, "sampler_init");
+        a[1].kind = WASM_I32, a[1].of.i32 = tools;
+        a[2].kind = WASM_I32, a[2].of.i32 = (int32_t)a_data; // 没有 custom_data 时为 0 (nullptr)
+        a[3].kind = WASM_I64, a[3].of.i64 = (int64_t)n_cdata;
+        ok = call(f_init, 4, a, nullptr, "sampler_init");
     }
     if (wd_disarm()) {
         snprintf(G_err, sizeof(G_err), "初始化超时 (全局构造 + sampler_init 合计超过 %gs)", INIT_TIMEOUT_MS / 1000.0);
@@ -277,12 +278,12 @@ bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n
 
 } // namespace WasmSamplerInternal
 
-bool load(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, int max_new) { // 新实例 + sampler_init; 失败时 error() 是原因; max_new 决定输出 store 的预留 (总额度上限)
+bool load(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n_cdata, bool thinking, bool tools, int max_new) { // 新实例 + sampler_init; 失败时 error() 是原因; max_new 决定输出 store 的预留 (总额度上限)
     if (!WasmSamplerInternal::start()) {
         snprintf(G_err, sizeof(G_err), "wasm 运行时不可用 (WAMR 初始化失败)");
         return false;
     }
-    bool ok = WasmSamplerInternal::load_impl(wasm, n, cdata, n_cdata, thinking, max_new);
+    bool ok = WasmSamplerInternal::load_impl(wasm, n, cdata, n_cdata, thinking, tools, max_new);
     if (!ok) WasmSamplerInternal::unload_impl();
     return ok;
 }
@@ -329,7 +330,7 @@ const char* error() { return G_err; }
 
 char G_err[128];
 
-bool load(const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool, int) {
+bool load(const uint8_t*, uint32_t, const uint8_t*, uint64_t, bool, bool, int) {
     snprintf(G_err, sizeof(G_err), "本 so 编译时没有 WAMR (未设置 WAMR_DIR), 不支持自定义采样");
     return false;
 }

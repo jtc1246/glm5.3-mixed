@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OpenAI 兼容 chat completions 服务: 支持 system / 多轮 / tool 消息、temperature、seed、reasoning_effort / enable_thinking, 其余参数忽略
+# OpenAI 兼容 chat completions 服务: 支持 system / 多轮 / tool 消息、函数调用 (tools, 它的存在与否是唯一开关)、temperature、seed、reasoning_effort / enable_thinking, 其余参数忽略
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 glm_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
 # --cache-dir: 缓存目录 (输出 token 缓存 sqlite; 以后的磁盘前缀缓存也放这里), 不指定则不启用
@@ -10,6 +10,7 @@ import glm_tok
 import wasm_sampler
 
 EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
+TOK_VER = "jtc.glm_dsa.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # GLM 官方 generation_config, 客户端只能覆盖 temperature
 
 G_args = None
@@ -79,7 +80,89 @@ def render_content(content): # 返回片段列表, ("u", 字符串) 是正文; �
     raise BadRequest("Unexpected content type.")
 
 
-def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None): # 按 chat_template.jinja 的结构 (不含 tools 定义) 直接拼 token, 但 assistant 历史不做模板的 strip, 按生成提示 + 模型原样生成的内容还原
+def tool_fn(tool): # OpenAI 的 {"type": "function", "function": {...}} 或直接函数对象 -> 函数对象 (与官方模板的解包一致)
+    return tool["function"] if isinstance(tool.get("function"), dict) else tool
+
+
+def tools_block(tools): # 序列开头的 tools 系统块 (与官方模板渲染逐字一致), 返回 seq 片段; 指令里的结构 token 按 id 插入 (官方整段编码也会得到控制 token)
+    # 工具 JSON: 按插入顺序、跳过 defer_loading / strict 两个 key, 值用 json.dumps(ensure_ascii=False) (transformers 的 tojson); 这些是结构文本, 不查输出 token 缓存
+    C = glm_tok.CTL
+    lines = []
+    for t in tools:
+        f = tool_fn(t)
+        if f.get("defer_loading"): # 模板: defer_loading 的工具不进 <tools>
+            continue
+        lines.append("{" + ", ".join(f'"{k}": {json.dumps(v, ensure_ascii=False)}' for k, v in f.items() if k not in ("defer_loading", "strict")) + "}\n")
+    return [C["<|system|>"], "\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n" + "".join(lines) + "</tools>\n\nFor each function call, output the function name and arguments within the following XML format:\n",
+            C["<tool_call>"], "{function-name}", C["<arg_key>"], "{arg-key-1}", C["</arg_key>"], C["<arg_value>"], "{arg-value-1}", C["</arg_value>"],
+            C["<arg_key>"], "{arg-key-2}", C["</arg_key>"], C["<arg_value>"], "{arg-value-2}", C["</arg_value>"], "...", C["</tool_call>"]]
+
+
+def tool_props(tools): # {函数名: {参数名: schema 类型}}, 生成侧参数值按它解析类型 (string / 未声明 -> 原样字符串, 其它 -> json.loads 失败则原样)
+    out = {}
+    for t in tools or []:
+        f = tool_fn(t)
+        params = f.get("parameters")
+        props = params.get("properties") if isinstance(params, dict) else None
+        if isinstance(f.get("name"), str):
+            out[f["name"]] = {k: v.get("type") if isinstance(v, dict) else None for k, v in (props if isinstance(props, dict) else {}).items()}
+    return out
+
+
+def tool_call_seq(tc): # 历史 assistant 的一个 tool_call -> seq 片段: 优先 raw_token_ids (版本匹配), 其次 raw_output, 否则按 name/arguments 以模板规则重建; 文本都不查输出 token 缓存
+    C = glm_tok.CTL
+    if isinstance(tc.get("raw_token_ids"), list) and tc.get("tokenizer_match_version") == TOK_VER:
+        segs = tc["raw_token_ids"]
+        if not segs or len(segs) % 2 == 0 or any(not isinstance(s, list) or any(not isinstance(x, int) for x in s) for s in segs):
+            raise BadRequest("raw_token_ids 必须是奇数个 (≥1) token 列表的列表 [函数名, 参数名, 参数值, ...]")
+        segs = [("t", s) for s in segs]
+    elif isinstance(tc.get("raw_output"), list):
+        segs = tc["raw_output"]
+        if not segs or len(segs) % 2 == 0 or any(not isinstance(s, str) for s in segs):
+            raise BadRequest("raw_output 必须是奇数个 (≥1) 字符串的列表 [函数名, 参数名, 参数值, ...]")
+    else:
+        f = tool_fn(tc)
+        name = f.get("name")
+        if not isinstance(name, str):
+            raise BadRequest("tool_calls 的 function 必须有字符串 name (或提供 raw_output / raw_token_ids)")
+        args = f.get("arguments")
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError as e:
+                raise BadRequest(f"tool_calls 的 arguments 不是合法 JSON: {e}")
+        if not isinstance(args, (dict, type(None))):
+            raise BadRequest("tool_calls 的 arguments 必须是 JSON 对象 (或其字符串)")
+        segs = [name]
+        for k, v in (args or {}).items():
+            segs += [k, v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)] # 模板规则: string 原样, 其它 tojson
+    seq = [C["<tool_call>"], segs[0]]
+    for j in range(1, len(segs), 2):
+        seq += [C["<arg_key>"], segs[j], C["</arg_key>"], C["<arg_value>"], segs[j + 1], C["</arg_value>"]]
+    return seq + [C["</tool_call>"]]
+
+
+def check_tool_flow(msgs): # 带 tool_calls 的 assistant 后面必须紧跟数量相等、顺序一致的 tool 结果 (双方都有 id 时按位置比对); 不跟在 tool_calls 后面的游离 tool 消息块维持原有的宽松渲染
+    for i, m in enumerate(msgs):
+        if m["role"] != "assistant" or not m.get("tool_calls"):
+            continue
+        if not isinstance(m["tool_calls"], list):
+            raise BadRequest("tool_calls 必须是列表")
+        if i == len(msgs) - 1:
+            raise BadRequest("最后一条消息是带 tool_calls 的 assistant: 函数调用不支持续写, 必须先回传全部调用结果")
+        j = i + 1
+        while j < len(msgs) and msgs[j]["role"] == "tool":
+            j += 1
+        n, want = j - (i + 1), m["tool_calls"]
+        if n != len(want):
+            raise BadRequest(f"第 {i + 1} 条消息 (assistant) 有 {len(want)} 个函数调用, 后面必须紧跟同样数量的 tool 结果 (收到 {n} 条)")
+        for k in range(n):
+            a, b = want[k].get("id"), msgs[i + 1 + k].get("tool_call_id")
+            if isinstance(a, str) and isinstance(b, str) and a != b:
+                raise BadRequest(f"第 {i + 2 + k} 条消息 (tool) 的 tool_call_id ({b}) 与调用顺序不符 (这个位置应是 {a})")
+
+
+def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None, tools=None): # 按 chat_template.jinja 的结构直接拼 token, 但 assistant 历史不做模板的 strip, 按生成提示 + 模型原样生成的内容还原
     # 正文只用 glm_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列
     # cont: 续写 ("content" / "reasoning", build_prompt 算好): 结尾的 assistant 轮不闭合、不加生成提示, 模型从提交的内容往后继续
     # cont_out: 续写时传入 dict, 返回被续字段的文本 (text) 和它在 prompt 里的 token (ids), 结束后与生成部分拼接存回输出 token 缓存
@@ -87,6 +170,8 @@ def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None): # 按
         cont_out = {}
     C = glm_tok.CTL
     seq = [C["[gMASK]"], C["<sop>"], C["<|system|>"], f"Reasoning Effort: {effort.capitalize()}"] # 序列最开头的系统信息, 改 effort 整个前缀都变
+    if tools:
+        seq += tools_block(tools) # 紧跟 effort 的独立 <|system|> 块 (独立缓存段), 多轮保持 tools 逐字节不变才有缓存
     for i, m in enumerate(msgs):
         c = render_content(m["content"])
         if m["role"] == "system":
@@ -102,14 +187,17 @@ def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None): # 按
                 else:
                     cont_out["text"] = rc
                     seq += [C["<|assistant|>"], C["<think>"], ("c", rc)]
-            elif isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次
-                seq += [C["<|assistant|>"], C["<think>"], ("u", rc), C["</think>"]] + c
-            else: # 没有 reasoning_content 字段: 不开 thinking 的轮次, 生成提示是 <think></think>
-                seq += [C["<|assistant|>"], C["<think>"], C["</think>"]] + c
+            else:
+                if isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次
+                    seq += [C["<|assistant|>"], C["<think>"], ("u", rc), C["</think>"]] + c
+                else: # 没有 reasoning_content 字段: 不开 thinking 的轮次, 生成提示是 <think></think>
+                    seq += [C["<|assistant|>"], C["<think>"], C["</think>"]] + c
+                for tc in m.get("tool_calls") or []: # 函数调用紧跟正文 (无分隔), 按 tool_call_seq 的优先级重建
+                    seq += tool_call_seq(tc)
         elif m["role"] == "tool":
-            if not i or msgs[i - 1]["role"] != "tool": # 连续 tool 消息共用一个 <|observation|>
+            if not i or msgs[i - 1]["role"] != "tool": # 连续 tool 消息共用一个 <|observation|> (整块是一个缓存段)
                 seq += [C["<|observation|>"]]
-            seq += [C["<tool_response>"]] + c + [C["</tool_response>"]]
+            seq += [C["<tool_response>"]] + [x[1] for x in c] + [C["</tool_response>"]] # 结果文本不查输出 token 缓存 (纯结构文本分词)
         else:
             raise BadRequest("Unexpected message role.")
     if cont is None:
@@ -120,6 +208,10 @@ def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None): # 按
             buf.append(x)
             continue
         if isinstance(x, tuple): # 正文: 输出 token 缓存里有就用存下的 token 序列 (之前的文本先单独分词); 没有就和两边的结构文本一起整段分词
+            if x[0] == "t": # 函数调用的 raw_token_ids 段: 原样拼接, 不查输出 token 缓存
+                ids += glm_tok.encode("".join(buf)) + x[1]
+                buf = []
+                continue
             hit = tokdb_get(x[1])
             if x[0] == "c": # 续写段: 一定在开头切开单独分词 (与生成时的边界一致, 缓存里有就用生成时的 token), 记进 cont_out
                 cont_out["ids"] = hit if hit is not None else glm_tok.encode(x[1])
@@ -147,6 +239,10 @@ def convert_messages(messages): # OpenAI 格式 -> 模板格式
         msg = {"role": role, "content": m.get("content")}
         if isinstance(m.get("reasoning_content"), str):
             msg["reasoning_content"] = m["reasoning_content"]
+        if m.get("tool_calls"): # 空列表等同没有
+            msg["tool_calls"] = m["tool_calls"]
+        if "tool_call_id" in m:
+            msg["tool_call_id"] = m["tool_call_id"]
         out.append(msg)
     return out
 
@@ -209,6 +305,10 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     if not isinstance(messages, list) or not messages:
         raise BadRequest("messages 不能为空")
     msgs = convert_messages(messages)
+    tools = body.get("tools") # tools 的存在与否是函数调用的唯一开关 (tool_choice 等一律忽略); 带了就必须是非空列表
+    if tools is not None and (not isinstance(tools, list) or not tools or any(not isinstance(t, dict) for t in tools)):
+        raise BadRequest("tools 必须是非空的对象列表 (不需要函数调用就不要带这个 key)")
+    check_tool_flow(msgs)
     enable_thinking, effort = thinking_options(body)
     cont = None # 续写: 最后一条是 assistant 就一定是续写, 有 content (含空串) 从正文继续, 否则有 reasoning_content (含空串) 在思考内继续; 此时 enable_thinking 被忽略 (全貌由提交内容确定), effort 照常进开头的系统信息
     if msgs[-1]["role"] == "assistant":
@@ -220,7 +320,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
             raise BadRequest("最后一条 assistant 消息没有 content 也没有 reasoning_content, 无法续写")
         enable_thinking = cont == "reasoning" # is_thinking: 正文续写已过思考, 思考内续写从思考中继续
     cont_out = {}
-    ids = build_tokens(msgs, enable_thinking, effort, cont, cont_out)
+    ids = build_tokens(msgs, enable_thinking, effort, cont, cont_out, tools)
     temp = body.get("temperature")
     sp = dict(SAMPLING)
     if temp is not None:
@@ -253,6 +353,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     so = body.get("stream_options")
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
     return {"ids": ids, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
+            "tools": tools is not None, "tool_props": tool_props(tools),
             "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
             "log_experts": bool(body.get("log_experts")), "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
@@ -271,7 +372,7 @@ def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输�
     n = 0
     wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     for tok in glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
-                            wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"]):
+                            tools=p["tools"], wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"]):
         n += 1
         if p["wasm"] and n == 1:
             p["wasm_init_out"] = glm.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
@@ -289,6 +390,7 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
         self.reasoning = ""
         self.content = ""
         self.ids = {"reasoning_content": [], "content": []} # 每个字段生成的 token (不含划分两段的 </think> 和停止 token), 存进输出 token 缓存
+        self.tool_toks = [] # 函数调用段的全部 token (从第一个 <tool_call> 起, 不含最后的停止 token); 不进上面的文本和 ids (不进输出 token 缓存)
 
     def add(self, field, new):
         if field == "reasoning_content":
@@ -297,7 +399,16 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
             self.content += new
         return field, new
 
-    def push(self, tok): # 返回 (字段名, 新增文本): 每个 token 都返回一次, 没有新增文本 (</think>、停止 token、字符还不完整) 时是空串
+    def push(self, tok): # 返回 (字段名, 新增文本): 每个 token 都返回一次, 没有新增文本 (</think>、停止 token、字符还不完整) 时是空串; 函数调用段的 token 一律返回空串 (流式借此保活)
+        if not self.tool_toks and tok == glm_tok.CTL["<tool_call>"]: # 进入函数调用段 (状态机保证此时思考已结束): 正文还不完整的字节先吐出来
+            self.tool_toks.append(tok)
+            new = self.dec.decode(b"", final=True)
+            self.dec.reset()
+            return self.add("content", new)
+        if self.tool_toks:
+            if tok not in glm.EOS_IDS:
+                self.tool_toks.append(tok)
+            return "content", ""
         field = "reasoning_content" if self.in_reasoning else "content"
         if tok in glm.EOS_IDS or (self.in_reasoning and tok == glm.THINK_END): # 停止 token / </think> 本身不进文本, 之前还不完整的字节吐出来 (U+FFFD), 不丢
             new = self.dec.decode(b"", final=True)
@@ -309,6 +420,36 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
 
     def finish(self): # 输出没有以停止 token 结束 (长度上限) 时, 剩下不完整的字节; 返回 (字段名, 文本)
         return self.add("reasoning_content" if self.in_reasoning else "content", self.dec.decode(b"", final=True))
+
+
+def parse_tool_calls(toks, props): # 生成的函数调用段 -> OpenAI tool_calls (结构由采样状态机保证); 函数名/参数名/参数值都是原文, 不 strip
+    # 参数值类型按 props (tool_props): 声明了非 string 类型才 json.loads (失败保持字符串), string / 未声明一律原样字符串; 重复参数名后者覆盖前者 (JSON 对象装不下重复)
+    # 每个调用带 3 个自定义 key: raw_output ([函数名, 参数名, 参数值, ...] 原文), tokenizer_match_version, raw_token_ids (每段的 token); 回传时按它们精确重建
+    C = glm_tok.CTL
+    calls, segs = [], None # segs: 当前调用的各文本段 token
+    for t in toks:
+        if t == C["<tool_call>"]:
+            segs = [[]]
+        elif t in (C["<arg_key>"], C["<arg_value>"]):
+            segs.append([])
+        elif t == C["</tool_call>"]: # 一个调用完整结束 (长度上限截断的未完成调用直接丢弃)
+            texts = [b"".join(glm_tok.token_bytes(x) for x in s).decode("utf-8", "replace") for s in segs]
+            pr = props.get(texts[0]) or {}
+            args = {}
+            for j in range(1, len(texts), 2):
+                k, v = texts[j], texts[j + 1]
+                if pr.get(k) not in (None, "string"):
+                    try:
+                        v = json.loads(v)
+                    except ValueError:
+                        pass
+                args[k] = v
+            calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function", "function": {"name": texts[0], "arguments": json.dumps(args, ensure_ascii=False)},
+                          "raw_output": texts, "tokenizer_match_version": TOK_VER, "raw_token_ids": segs})
+            segs = None
+        elif t not in (C["</arg_key>"], C["</arg_value>"]) and segs is not None:
+            segs[-1].append(t)
+    return calls
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -367,7 +508,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         try:
             with G_lock:
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', tools {len(p['tool_props'])}' if p['tools'] else ''}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
@@ -402,12 +543,15 @@ class Handler(BaseHTTPRequestHandler):
                 souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec, p)
+        calls = parse_tool_calls(dec.tool_toks, p["tool_props"]) if dec.tool_toks else []
         msg = {"role": "assistant", "content": dec.content}
+        if calls:
+            msg["tool_calls"] = calls
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
         out = {
             "id": rid, "object": "chat.completion", "created": int(time.time()), "model": G_args.model_name,
-            "choices": [{"index": 0, "message": msg, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}],
+            "choices": [{"index": 0, "message": msg, "finish_reason": "tool_calls" if calls else ("stop" if last in glm.EOS_IDS else "length")}],
             "usage": make_usage(p, n_out),
         }
         if p["log_experts"]: # [token][75 层][8 个 uint8 专家 id], 从 start 位置起 (命中的没有); 最后一个输出 token 没做前向, 不在其中
@@ -444,7 +588,10 @@ class Handler(BaseHTTPRequestHandler):
         if p["log_experts"] and last is not None: # 输出部分的专家记录 (最后一个输出 token 没做前向, 不在其中)
             off = len(p["ids"]) - glm.experts_start()
             self.write_sse({**base, "choices": [], "experts": {"start": len(p["ids"]), "data": base64.b64encode(glm.experts_data(off, max(glm.experts_n() - off, 0))).decode()}})
-        fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "stop" if last in glm.EOS_IDS else "length"}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
+        calls = parse_tool_calls(dec.tool_toks, p["tool_props"]) if dec.tool_toks else []
+        if calls: # 函数调用不逐 token 流式 (段内每个 token 已发过空串保活), 攒完整后一次性发
+            self.write_sse({**base, "choices": [{"index": 0, "delta": {"tool_calls": [{"index": k, **c} for k, c in enumerate(calls)]}, "finish_reason": None}]})
+        fin = {**base, "choices": [{"index": 0, "delta": {field: rest}, "finish_reason": "tool_calls" if calls else ("stop" if last in glm.EOS_IDS else "length")}]} # rest: 截断时剩下的不完整字节 (U+FFFD), 一般为空串
         if p["include_usage"]: # OpenAI: stream_options.include_usage 时在 [DONE] 前单独发一个 choices 为空、带 usage 的 chunk
             self.write_sse(fin)
             self.write_sse({**base, "choices": [], "usage": make_usage(p, n_out)})

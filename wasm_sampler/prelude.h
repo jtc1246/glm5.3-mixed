@@ -39,14 +39,38 @@ const int GS_VOCAB = 154880; // logits 个数, 含控制 token 和输出层填�
 const int GS_N_TEXT = 154820; // 普通文本 token 是 [0, GS_N_TEXT)
 const int GS_END_OF_TEXT = 154820, GS_USER = 154827, GS_OBSERVATION = 154829; // 三个结束 token (不在思考中时可返回, 结束本次生成)
 const int GS_THINK_END = 154842; // </think> (思考中可返回, 结束思考)
+const int GS_TOOL_CALL = 154843, GS_TOOL_CALL_END = 154844, GS_ARG_KEY = 154847, GS_ARG_KEY_END = 154848, GS_ARG_VALUE = 154849, GS_ARG_VALUE_END = 154850; // 函数调用的结构 token (is_tool_call_mode 时按状态机可返回)
 
-// 返回值的合法性 (服务端检查, 不合法则请求报错): 普通文本; 思考中 (thinking 模式且还没返回过 GS_THINK_END) 是 GS_THINK_END (结束思考), 否则是三个结束 token 之一 (结束本次生成); 思考中不能直接结束, 其余控制 token 都不允许
+// 返回值的合法性 (服务端检查, 不合法则请求报错): 普通文本; 思考中 (thinking 模式且还没返回过 GS_THINK_END) 是 GS_THINK_END (结束思考), 否则是三个结束 token 之一 (结束本次生成); 思考中不能直接结束
+// is_tool_call_mode 时思考结束后还按工具调用状态机放行结构 token (集合见 GsToolState::allowed), 状态由用户自己跟踪 (每返回一个 token 后 update); 违反集合的返回值会让整个请求报错结束
 // 何时结束思考、何时结束生成完全由用户决定, 没有额外的结束信号; 不返回结束 token 就一直生成到上下文用完
-inline bool gs_allowed(int id, bool in_thinking) {
+inline bool gs_allowed(int id, bool in_thinking) { // 非工具调用模式的合法集合
     if (id >= 0 && id < GS_N_TEXT) return true;
     if (in_thinking) return id == GS_THINK_END;
     return id == GS_END_OF_TEXT || id == GS_USER || id == GS_OBSERVATION;
 }
+struct GsToolState { // 工具调用模式的状态机 (与服务端一致)
+    int s = 0; // 0 正常, 1 函数名, 2 参数名, 3 刚出 </arg_key>, 4 参数值, 5 刚出 </arg_value>, 6 刚出 </tool_call>
+    void update(int t) {
+        if (t == GS_TOOL_CALL) s = 1;
+        else if (t == GS_ARG_KEY) s = 2;
+        else if (t == GS_ARG_KEY_END) s = 3;
+        else if (t == GS_ARG_VALUE) s = 4;
+        else if (t == GS_ARG_VALUE_END) s = 5;
+        else if (t == GS_TOOL_CALL_END) s = 6;
+    }
+    bool allowed(int id, bool in_thinking) const { // 当前可返回的集合 (思考中时结构状态必为 0)
+        if (in_thinking) return (id >= 0 && id < GS_N_TEXT) || id == GS_THINK_END;
+        bool text = id >= 0 && id < GS_N_TEXT;
+        if (s == 0) return text || id == GS_END_OF_TEXT || id == GS_USER || id == GS_OBSERVATION || id == GS_TOOL_CALL;
+        if (s == 1) return text || id == GS_ARG_KEY || id == GS_TOOL_CALL_END;
+        if (s == 2) return text || id == GS_ARG_KEY_END;
+        if (s == 3) return id == GS_ARG_VALUE;
+        if (s == 4) return text || id == GS_ARG_VALUE_END;
+        if (s == 5) return id == GS_ARG_KEY || id == GS_TOOL_CALL_END;
+        return id == GS_TOOL_CALL || id == GS_OBSERVATION; // 6: 只能开下一个调用或结束
+    }
+};
 inline float gs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格化数、inf、nan)
     uint32_t s = (uint32_t)(h & 0x8000) << 16, e = (h >> 10) & 0x1f, m = h & 0x3ff, f;
     if (e == 31) f = s | 0x7f800000 | (m << 13);
@@ -62,11 +86,11 @@ inline float gs_half_to_float(uint16_t h) { // IEEE fp16 -> float (含非规格�
 const int GS_OUT_CAP = 4 << 20; // 自定义输出缓冲 4MB (额度之外的硬上限)
 
 // 用户实现:
-// sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
+// sampler_init: 每个请求开始时调用一次; is_thinking_mode: 本次是否开了 thinking (生成从思考中开始); is_tool_call_mode: 本次是否允许函数调用 (请求带 tools); custom_data: 请求的 sampler_data (base64 解码后), 没有时为 nullptr / 0, 整个请求内有效
 // sample: 每步调用一次, data 是本步的 GS_VOCAB 个 logits (float32 原始输出, 小端), 返回本步的 token
 // out / out_len: 自定义输出 (二进制, 服务端 base64 返回给客户端): 往 out 写数据并把字节数写进 out_len (每次调用前被清零, 不写就是没有输出)
 // 额度: sampler_init 1MB, 之后每个 token 2*(GS_VOCAB+1000) 字节, 没用完的累积; 单次写入超过剩余额度或 4MB 缓冲, 本请求报错
-void sampler_init(bool is_thinking_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
+void sampler_init(bool is_thinking_mode, bool is_tool_call_mode, void* custom_data, uint64_t custom_data_len, void* out, int& out_len);
 int sample(void* data, void* out, int& out_len);
 
 float gs_logits[GS_VOCAB];
@@ -78,9 +102,9 @@ __attribute__((export_name("gs_logits_ptr"))) float* gs_logits_ptr() { return gs
 __attribute__((export_name("gs_output_ptr"))) uint8_t* gs_output_ptr() { return gs_output; }
 __attribute__((export_name("gs_output_len_ptr"))) int* gs_output_len_ptr() { return &gs_output_len; }
 __attribute__((export_name("gs_alloc"))) void* gs_alloc(uint32_t n) { return malloc(n); } // 服务端用它在线性内存里放 custom_data
-__attribute__((export_name("gs_init"))) void gs_init(int thinking, void* p, uint64_t n) {
+__attribute__((export_name("gs_init"))) void gs_init(int thinking, int tool_call, void* p, uint64_t n) {
     gs_output_len = 0; // 每次调用前清零, 不残留上一次的
-    sampler_init(thinking != 0, p, n, gs_output, gs_output_len);
+    sampler_init(thinking != 0, tool_call != 0, p, n, gs_output, gs_output_len);
 }
 __attribute__((export_name("gs_sample"))) int gs_sample() {
     gs_output_len = 0;
