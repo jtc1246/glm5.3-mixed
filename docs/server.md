@@ -45,6 +45,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]   # 仓库根的 st
 - effort 渲染成**序列最开头**的系统信息 `[gMASK]<sop><|system|>Reasoning Effort: Low/High/Max` — 改 effort 整个前缀都变 (将来的磁盘前缀缓存会整体失效, 多轮对话保持 effort 不变才有缓存收益)
 - `enable_thinking: false` (或 effort none/minimal): 生成提示从 `<|assistant|><think>` 变成 `<|assistant|><think></think>`, 与模板历史里非思考轮次的表示一致 (官方模板没有这个开关, 这是本服务的扩展)。⚠️ 对 GLM-5.3 这是分布外用法 (官方模板永远思考), temp>0 时偶发把思考内容漏进正文并陷入重复循环不收尾 (实测同一请求 temp 1.0 一次正常结束 272 token, 一次循环到 37984 token 仍不停, 只能靠断开止损), 谨慎使用
 - 开 thinking 时回复里 `</think>` 之前的内容在 `reasoning_content`, 之后在 `content`; 多轮时客户端把两个字段原样回传即可精确还原
+- **续写**: 最后一条消息是 assistant 时一定按续写处理, 该轮不闭合 (不加新生成提示), 模型从提交的内容往后继续生成。有 `content` (含空串) 从正文继续 (`reasoning_content` 没提交按空串, token 上与非思考轮次相同; is_thinking=false, 回复只有 `content`); 没有 `content` 只有 `reasoning_content` (含空串) 在思考内继续 (is_thinking=true, 流程与正常生成相同); 两个 key 都没有报 400。此时 `enable_thinking` / none / minimal 被忽略 (全貌由提交内容确定), effort 照常进开头的系统信息 (与原请求一致才能命中缓存)。被续的字段合并成一个续写段, 在开头单独切开分词 (与生成时的边界一致), 照常查输出 token 缓存 (查到就用生成时的 token); 结束后把 已提交部分+生成部分 拼接成整体存回输出 token 缓存。续写 prompt 没有结束位置、不产生新缓存点, 前缀最多命中到上一条消息末尾; 但生成结束时写的输出缓存点覆盖 续写段+生成 整块, 将来回传完整内容可整体命中 (tests/test_continue.py, 并经 usage 实测验证)
 
 ## 3. 分词与 token 拼接 (必须绝对准确)
 

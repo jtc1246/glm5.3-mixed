@@ -49,12 +49,19 @@ def tokdb_put(text, ids): # 已有同样的文本就覆盖
         G_tokdb.execute("INSERT OR REPLACE INTO output_tokens (key, tokens) VALUES (?, ?)", (hashlib.sha256(text.encode("utf-8")).digest(), b"".join(t.to_bytes(3, "little") for t in ids)))
 
 
-def save_output(dec): # 生成结束 (含客户端断开) 时把这次的输出存进输出 token 缓存: 开 thinking 时思考和正文各一行, 否则只有正文
+def save_output(dec, p): # 生成结束 (含客户端断开) 时把这次的输出存进输出 token 缓存: 开 thinking 时思考和正文各一行, 否则只有正文
+    # 续写时被续的字段存 已提交部分 + 生成部分 拼接的整体 (key 是拼接后的文本, token 是 prompt 里续写段用的 + 生成的), 将来回传完整内容可以逐 token 还原
     if G_tokdb is None:
         return
+    r_text, r_ids = dec.reasoning, dec.ids["reasoning_content"]
+    c_text, c_ids = dec.content, dec.ids["content"]
+    if p["cont"] == "reasoning":
+        r_text, r_ids = p["cont_text"] + r_text, p["cont_ids"] + r_ids
+    elif p["cont"] == "content":
+        c_text, c_ids = p["cont_text"] + c_text, p["cont_ids"] + c_ids
     if dec.thinking:
-        tokdb_put(dec.reasoning, dec.ids["reasoning_content"])
-    tokdb_put(dec.content, dec.ids["content"])
+        tokdb_put(r_text, r_ids)
+    tokdb_put(c_text, c_ids)
 
 
 def render_content(content): # 返回片段列表, ("u", 字符串) 是正文; 只支持文本 (本引擎没有多模态输入)
@@ -72,8 +79,12 @@ def render_content(content): # 返回片段列表, ("u", 字符串) 是正文; �
     raise BadRequest("Unexpected content type.")
 
 
-def build_tokens(msgs, enable_thinking, effort): # 按 chat_template.jinja 的结构 (不含 tools 定义) 直接拼 token, 但 assistant 历史不做模板的 strip, 按生成提示 + 模型原样生成的内容还原
+def build_tokens(msgs, enable_thinking, effort, cont=None, cont_out=None): # 按 chat_template.jinja 的结构 (不含 tools 定义) 直接拼 token, 但 assistant 历史不做模板的 strip, 按生成提示 + 模型原样生成的内容还原
     # 正文只用 glm_tok.encode 按文本分词 (不可能产生控制 token), 控制 token 由这里按 id 插入; 每段正文先查输出 token 缓存, 查到就直接用生成时的 token 序列
+    # cont: 续写 ("content" / "reasoning", build_prompt 算好): 结尾的 assistant 轮不闭合、不加生成提示, 模型从提交的内容往后继续
+    # cont_out: 续写时传入 dict, 返回被续字段的文本 (text) 和它在 prompt 里的 token (ids), 结束后与生成部分拼接存回输出 token 缓存
+    if cont_out is None:
+        cont_out = {}
     C = glm_tok.CTL
     seq = [C["[gMASK]"], C["<sop>"], C["<|system|>"], f"Reasoning Effort: {effort.capitalize()}"] # 序列最开头的系统信息, 改 effort 整个前缀都变
     for i, m in enumerate(msgs):
@@ -84,7 +95,14 @@ def build_tokens(msgs, enable_thinking, effort): # 按 chat_template.jinja 的�
             seq += [C["<|user|>"]] + c
         elif m["role"] == "assistant": # 还原成当时的生成提示 + 模型原样生成的内容 (本服务返回的 reasoning_content / content 都是原样的)
             rc = m.get("reasoning_content")
-            if isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次
+            if cont is not None and i == len(msgs) - 1: # 续写: 本轮不闭合, 从提交的内容往后继续生成; rc 没提交按空串 (token 上与非思考轮次的 <think></think> 相同); 被续的字段合并成一个续写段 ("c")
+                if cont == "content":
+                    cont_out["text"] = "".join(x[1] for x in c) # render_content 已保证全是文本
+                    seq += [C["<|assistant|>"], C["<think>"], ("u", rc if isinstance(rc, str) else ""), C["</think>"], ("c", cont_out["text"])]
+                else:
+                    cont_out["text"] = rc
+                    seq += [C["<|assistant|>"], C["<think>"], ("c", rc)]
+            elif isinstance(rc, str): # 有 reasoning_content (不管是否为空) 就是开 thinking 的轮次
                 seq += [C["<|assistant|>"], C["<think>"], ("u", rc), C["</think>"]] + c
             else: # 没有 reasoning_content 字段: 不开 thinking 的轮次, 生成提示是 <think></think>
                 seq += [C["<|assistant|>"], C["<think>"], C["</think>"]] + c
@@ -94,7 +112,8 @@ def build_tokens(msgs, enable_thinking, effort): # 按 chat_template.jinja 的�
             seq += [C["<tool_response>"]] + c + [C["</tool_response>"]]
         else:
             raise BadRequest("Unexpected message role.")
-    seq += [C["<|assistant|>"], C["<think>"]] + ([] if enable_thinking else [C["</think>"]]) # 生成提示; 不开 thinking 时直接闭合 (同模板历史里的非思考轮次)
+    if cont is None:
+        seq += [C["<|assistant|>"], C["<think>"]] + ([] if enable_thinking else [C["</think>"]]) # 生成提示; 不开 thinking 时直接闭合 (同模板历史里的非思考轮次)
     ids, buf = [], []
     for x in seq + [None]:
         if isinstance(x, str):
@@ -102,6 +121,11 @@ def build_tokens(msgs, enable_thinking, effort): # 按 chat_template.jinja 的�
             continue
         if isinstance(x, tuple): # 正文: 输出 token 缓存里有就用存下的 token 序列 (之前的文本先单独分词); 没有就和两边的结构文本一起整段分词
             hit = tokdb_get(x[1])
+            if x[0] == "c": # 续写段: 一定在开头切开单独分词 (与生成时的边界一致, 缓存里有就用生成时的 token), 记进 cont_out
+                cont_out["ids"] = hit if hit is not None else glm_tok.encode(x[1])
+                ids += glm_tok.encode("".join(buf)) + cont_out["ids"]
+                buf = []
+                continue
             if hit is None:
                 buf.append(x[1])
                 continue
@@ -186,7 +210,17 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
         raise BadRequest("messages 不能为空")
     msgs = convert_messages(messages)
     enable_thinking, effort = thinking_options(body)
-    ids = build_tokens(msgs, enable_thinking, effort)
+    cont = None # 续写: 最后一条是 assistant 就一定是续写, 有 content (含空串) 从正文继续, 否则有 reasoning_content (含空串) 在思考内继续; 此时 enable_thinking 被忽略 (全貌由提交内容确定), effort 照常进开头的系统信息
+    if msgs[-1]["role"] == "assistant":
+        if msgs[-1]["content"] is not None:
+            cont = "content"
+        elif "reasoning_content" in msgs[-1]:
+            cont = "reasoning"
+        else:
+            raise BadRequest("最后一条 assistant 消息没有 content 也没有 reasoning_content, 无法续写")
+        enable_thinking = cont == "reasoning" # is_thinking: 正文续写已过思考, 思考内续写从思考中继续
+    cont_out = {}
+    ids = build_tokens(msgs, enable_thinking, effort, cont, cont_out)
     temp = body.get("temperature")
     sp = dict(SAMPLING)
     if temp is not None:
@@ -218,7 +252,8 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
         raise BadRequest("sampler_data 只能和 sampler_cpp 一起用")
     so = body.get("stream_options")
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
-    return {"ids": ids, "thinking": enable_thinking, "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
+    return {"ids": ids, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
+            "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
             "log_experts": bool(body.get("log_experts")), "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -332,7 +367,7 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
         try:
             with G_lock:
-                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
+                log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
                 if stream:
                     self.handle_stream(p, rid)
                 else:
@@ -366,7 +401,7 @@ class Handler(BaseHTTPRequestHandler):
             if p["wasm"]:
                 souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
-        save_output(dec)
+        save_output(dec, p)
         msg = {"role": "assistant", "content": dec.content}
         if p["thinking"]:
             msg["reasoning_content"] = dec.reasoning
@@ -405,7 +440,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             gen.close() # 客户端断开时也会走到这里, 结束生成并释放锁
             field, rest = dec.finish()
-            save_output(dec) # 客户端断开时也存 (客户端可能保留了已收到的部分)
+            save_output(dec, p) # 客户端断开时也存 (客户端可能保留了已收到的部分)
         if p["log_experts"] and last is not None: # 输出部分的专家记录 (最后一个输出 token 没做前向, 不在其中)
             off = len(p["ids"]) - glm.experts_start()
             self.write_sse({**base, "choices": [], "experts": {"start": len(p["ids"]), "data": base64.b64encode(glm.experts_data(off, max(glm.experts_n() - off, 0))).decode()}})
