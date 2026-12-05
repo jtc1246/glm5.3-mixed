@@ -11,6 +11,7 @@ import wasm_sampler
 
 EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
 TOK_VER = "jtc.glm_dsa.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
+TPL_VER = "jtc.one_name_then_paired_key_value_key_first.v1_0" # raw_output 的模板层协议标识 ([函数名, 参数名, 参数值, ...], 协议一致才能用)
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # GLM 官方 generation_config, 客户端只能覆盖 temperature
 
 G_args = None
@@ -109,14 +110,28 @@ def tool_props(tools): # {函数名: {参数名: schema 类型}}, 生成侧参�
     return out
 
 
-def tool_call_seq(tc): # 历史 assistant 的一个 tool_call -> seq 片段: 优先 raw_token_ids (版本匹配), 其次 raw_output, 否则按 name/arguments 以模板规则重建; 文本都不查输出 token 缓存
+def ids_b64(ids): # token 序列 -> int24 小端 base64 (与输出 token 缓存同一编码)
+    return base64.b64encode(b"".join(t.to_bytes(3, "little") for t in ids)).decode()
+
+
+def b64_ids(s): # int24 小端 base64 -> token 列表, 不合法时 BadRequest
+    try:
+        b = base64.b64decode(s, validate=True)
+    except (ValueError, TypeError) as e:
+        raise BadRequest(f"raw_token_ids 的 base64 不合法: {e}")
+    if len(b) % 3:
+        raise BadRequest(f"raw_token_ids 解码后 {len(b)} 字节, 不是 3 的倍数 (int24 小端)")
+    return [int.from_bytes(b[i:i + 3], "little") for i in range(0, len(b), 3)]
+
+
+def tool_call_seq(tc): # 历史 assistant 的一个 tool_call -> seq 片段: raw_token_ids (tokenizer_match_version 匹配) > raw_output (template_level_protocol 匹配) > name/arguments; 文本都不查输出 token 缓存
     C = glm_tok.CTL
     if isinstance(tc.get("raw_token_ids"), list) and tc.get("tokenizer_match_version") == TOK_VER:
         segs = tc["raw_token_ids"]
-        if not segs or len(segs) % 2 == 0 or any(not isinstance(s, list) or any(not isinstance(x, int) for x in s) for s in segs):
-            raise BadRequest("raw_token_ids 必须是奇数个 (≥1) token 列表的列表 [函数名, 参数名, 参数值, ...]")
-        segs = [("t", s) for s in segs]
-    elif isinstance(tc.get("raw_output"), list):
+        if not segs or len(segs) % 2 == 0 or any(not isinstance(s, str) for s in segs):
+            raise BadRequest("raw_token_ids 必须是奇数个 (≥1) int24 base64 字符串的列表 [函数名, 参数名, 参数值, ...]")
+        segs = [("t", b64_ids(s)) for s in segs]
+    elif isinstance(tc.get("raw_output"), list) and tc.get("template_level_protocol") == TPL_VER:
         segs = tc["raw_output"]
         if not segs or len(segs) % 2 == 0 or any(not isinstance(s, str) for s in segs):
             raise BadRequest("raw_output 必须是奇数个 (≥1) 字符串的列表 [函数名, 参数名, 参数值, ...]")
@@ -424,7 +439,7 @@ class Decoder: # 增量解码 (按字节, 标准库 utf-8 增量解码器), 遇�
 
 def parse_tool_calls(toks, props): # 生成的函数调用段 -> OpenAI tool_calls (结构由采样状态机保证); 函数名/参数名/参数值都是原文, 不 strip
     # 参数值类型按 props (tool_props): 声明了非 string 类型才 json.loads (失败保持字符串), string / 未声明一律原样字符串; 重复参数名后者覆盖前者 (JSON 对象装不下重复)
-    # 每个调用带 3 个自定义 key: raw_output ([函数名, 参数名, 参数值, ...] 原文), tokenizer_match_version, raw_token_ids (每段的 token); 回传时按它们精确重建
+    # 每个调用带 4 个自定义 key: raw_output ([函数名, 参数名, 参数值, ...] 原文) + template_level_protocol, raw_token_ids (每段 int24 小端 base64) + tokenizer_match_version; 回传时按它们精确重建
     C = glm_tok.CTL
     calls, segs = [], None # segs: 当前调用的各文本段 token
     for t in toks:
@@ -445,7 +460,7 @@ def parse_tool_calls(toks, props): # 生成的函数调用段 -> OpenAI tool_cal
                         pass
                 args[k] = v
             calls.append({"id": f"call_{uuid.uuid4().hex[:24]}", "type": "function", "function": {"name": texts[0], "arguments": json.dumps(args, ensure_ascii=False)},
-                          "raw_output": texts, "tokenizer_match_version": TOK_VER, "raw_token_ids": segs})
+                          "raw_output": texts, "template_level_protocol": TPL_VER, "raw_token_ids": [ids_b64(s) for s in segs], "tokenizer_match_version": TOK_VER})
             segs = None
         elif t not in (C["</arg_key>"], C["</arg_value>"]) and segs is not None:
             segs[-1].append(t)

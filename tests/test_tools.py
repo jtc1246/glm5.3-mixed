@@ -69,21 +69,26 @@ chk("arguments 字符串与 dict 渲染一致", server.build_tokens([U, A_S, T_R
 
 # tool_call_seq 重建优先级
 tc_ids = [enc("get_weather"), enc("city"), enc("北京")]
-raw = {"id": "x", "function": {"name": "别的", "arguments": "{}"}, "raw_output": ["get_weather", "city", "北京"], "tokenizer_match_version": server.TOK_VER, "raw_token_ids": tc_ids}
+raw = {"id": "x", "function": {"name": "别的", "arguments": "{}"}, "raw_output": ["get_weather", "city", "北京"], "template_level_protocol": server.TPL_VER,
+       "tokenizer_match_version": server.TOK_VER, "raw_token_ids": [server.ids_b64(s) for s in tc_ids]}
 want = [C["<tool_call>"]] + tc_ids[0] + [C["<arg_key>"]] + tc_ids[1] + [C["</arg_key>"], C["<arg_value>"]] + tc_ids[2] + [C["</arg_value>"], C["</tool_call>"]]
 got = server.build_tokens([U, {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [raw]}, {"role": "tool", "content": "r"}, U], True, "max")
 chk("版本匹配时用 raw_token_ids (忽略 name/arguments)", "".join(map(str, want)) in "".join(map(str, got)) and all(t in got for t in (C["<tool_call>"], C["</tool_call>"])))
-fake = [[999001], [999002], [999003]] # 故意不是真分词结果, 验证原样拼接
+fake = [server.ids_b64([999001]), server.ids_b64([999002]), server.ids_b64([999003])] # 故意不是真分词结果, 验证原样拼接
 raw2 = {**raw, "raw_token_ids": fake}
 got2 = server.build_tokens([U, {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [raw2]}, {"role": "tool", "content": "r"}, U], True, "max")
 chk("raw_token_ids 原样拼接 (不重新分词)", all(x in got2 for x in (999001, 999002, 999003)))
-raw3 = {**raw, "tokenizer_match_version": "other.v9"} # 版本不同 -> 用 raw_output 重新分词
+raw3 = {**raw, "tokenizer_match_version": "other.v9"} # tokenizer 版本不同 -> 用 raw_output 重新分词
 got3 = server.build_tokens([U, {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [raw3]}, {"role": "tool", "content": "r"}, U], True, "max")
 chk("版本不同时用 raw_output", got3 == got)
 raw4 = {"function": {"name": "get_weather", "arguments": {"city": "北京"}}} # 都没有 -> name/arguments
 got4 = server.build_tokens([U, {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [raw4]}, {"role": "tool", "content": "r"}, U], True, "max")
 chk("没有 raw_* 时按 name/arguments 重建", got4 == got)
-for bad, tag in [({**raw, "raw_token_ids": [enc("a"), enc("b")]}, "raw_token_ids 偶数段报错"),
+raw5 = {**raw3, "template_level_protocol": "jtc.raw_xml.qwen35.v1_0", "raw_output": ["<function=f>"]} # 不认别家协议的 raw_output -> 跳到 name/arguments
+got5 = server.build_tokens([U, {"role": "assistant", "content": "", "reasoning_content": "", "tool_calls": [{**raw5, "function": {"name": "get_weather", "arguments": {"city": "北京"}}}]}, {"role": "tool", "content": "r"}, U], True, "max")
+chk("template_level_protocol 不匹配时跳过 raw_output", got5 == got)
+for bad, tag in [({**raw, "raw_token_ids": [server.ids_b64(enc("a")), server.ids_b64(enc("b"))]}, "raw_token_ids 偶数段报错"),
+                 ({**raw, "raw_token_ids": ["@@@", server.ids_b64([1]), server.ids_b64([2])]}, "raw_token_ids 非法 base64 报错"),
                  ({"raw_output": ["f", "k"]}, "raw_output 偶数段报错"),
                  ({"raw_output": []}, "raw_output 空列表报错"),
                  ({"function": {"name": "f", "arguments": "{bad"}}, "arguments 非法 JSON 报错"),
@@ -114,7 +119,8 @@ chk("重复 key 后者覆盖", json.loads(calls[0]["function"]["arguments"]) == 
 toks = mk(" get_weather\n", "city", " 北京 ")
 calls = server.parse_tool_calls(toks, props)
 chk("名字/值原文不 strip", calls[0]["function"]["name"] == " get_weather\n" and calls[0]["raw_output"] == [" get_weather\n", "city", " 北京 "])
-chk("raw_token_ids 与原 token 往返一致", server.tool_call_seq(calls[0]) == [C["<tool_call>"], ("t", calls[0]["raw_token_ids"][0]), C["<arg_key>"], ("t", calls[0]["raw_token_ids"][1]), C["</arg_key>"], C["<arg_value>"], ("t", calls[0]["raw_token_ids"][2]), C["</arg_value>"], C["</tool_call>"]])
+want_rt = [C["<tool_call>"], ("t", server.b64_ids(calls[0]["raw_token_ids"][0])), C["<arg_key>"], ("t", server.b64_ids(calls[0]["raw_token_ids"][1])), C["</arg_key>"], C["<arg_value>"], ("t", server.b64_ids(calls[0]["raw_token_ids"][2])), C["</arg_value>"], C["</tool_call>"]]
+chk("raw_token_ids (int24 base64) 与原 token 往返一致", server.tool_call_seq(calls[0]) == want_rt and calls[0]["template_level_protocol"] == server.TPL_VER)
 two = server.parse_tool_calls(mk("calc", "expr", "1+1") + mk("calc", "expr", "2*3"), {})
 chk("并行调用解析", len(two) == 2 and json.loads(two[1]["function"]["arguments"]) == {"expr": "2*3"} and two[0]["id"] != two[1]["id"])
 part = mk("calc", "expr", "1+1") + [C["<tool_call>"]] + enc("calc") # 第二个没结束 (长度截断)
