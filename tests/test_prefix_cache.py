@@ -8,7 +8,7 @@ import glm_tok
 import server
 
 MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
-CACHE = "/root/local_llm/glm53_cache_test"
+CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prefix_cache_tmp") # 测试专用缓存目录, 每次清空重建
 shutil.rmtree(CACHE, ignore_errors=True)
 os.makedirs(CACHE)
 glm_tok.load(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")

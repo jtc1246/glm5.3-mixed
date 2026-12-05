@@ -15,7 +15,7 @@ OUT = os.path.join(OUT_DIR, 'cuda_weights.safetensors')
 Q4_K, ROW_BYTES_PER_256 = 12, 144
 CONVERT_SUFFIX = ('self_attn.q_a_proj.weight', 'self_attn.q_b_proj.weight', 'self_attn.kv_a_proj_with_mqa.weight', 'self_attn.kv_b_proj.weight', 'self_attn.o_proj.weight', 'shared_experts.gate_proj.weight', 'shared_experts.up_proj.weight', 'shared_experts.down_proj.weight', 'mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight')  # mlp.xx_proj 只有 dense 层 0-2 存在 (专家不在本文件)
 
-g = ctypes.CDLL(f'{ROOT}/vendor/llama.cpp/build/bin/libggml-base.so')
+g = ctypes.CDLL(f'{ROOT}/hf_mirror/libggml-base.so') # 入库的 llama.cpp b80ec40d 编译产物 (与当初量化用的逐字节相同)
 g.ggml_quantize_chunk.restype = ctypes.c_size_t
 g.ggml_quantize_chunk.argtypes = [ctypes.c_int, ctypes.POINTER(ctypes.c_float), ctypes.c_void_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64, ctypes.POINTER(ctypes.c_float)]
 E4M3_LUT = np.zeros(256, dtype=np.float32)  # fp8 e4m3fn 查表

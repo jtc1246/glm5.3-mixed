@@ -41,7 +41,7 @@ def load_chat(path): # Open WebUI 导出里的全部文本 (含思考)
 
 
 texts = []
-for f in ["/root/local_llm/chats/chat-export-1794399975747.json", "/root/local_llm/chats/chat-export-1794399992529.json"]:
+for f in ["/root/local_llm/chats/chat-export-1794399975747.json", "/root/local_llm/chats/chat-export-1794399992529.json"]: # 本人本机的聊天导出 (未入库), 不存在则跳过, 其余真实文本用仓库自身文件
     if os.path.isfile(f):
         texts += load_chat(f)
 repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

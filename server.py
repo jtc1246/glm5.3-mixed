@@ -2,7 +2,7 @@
 # OpenAI 兼容 chat completions 服务: 支持 system / 多轮 / tool 消息、函数调用 (tools, 它的存在与否是唯一开关)、temperature、seed、reasoning_effort / enable_thinking, 其余参数忽略
 # 推理引擎是单序列全局状态 (NPU+CUDA 混合), 请求用全局锁串行处理, 并发请求在 python 排队等待而不报错
 # 分词全部用自己的 glm_tok: 控制 token 只按 id 插入, 正文只按文本分词 (不可能产生控制 token)
-# --cache-dir: 缓存目录 (输出 token 缓存 sqlite; 以后的磁盘前缀缓存也放这里), 不指定则不启用
+# --cache-dir: 缓存目录 (输出 token 缓存 sqlite + 磁盘前缀缓存), 不指定则不启用
 import os, sys, json, time, uuid, base64, codecs, ctypes, fcntl, shlex, random, shutil, sqlite3, hashlib, argparse, threading
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import glm
@@ -627,7 +627,7 @@ def main():
     p.add_argument("--gpu", type=int, default=0, help="CUDA GPU 编号")
     p.add_argument("--ctx", type=int, default=None, help="最大上下文 (prompt + 输出), 默认用引擎默认值 (GLM_CTX 环境变量, 1048576)")
     p.add_argument("--model-name", default="glm-5.3", help="对外返回的模型名; 请求里的 model 不校验")
-    p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite); 磁盘前缀缓存以后也放这里")
+    p.add_argument("--cache-dir", default=None, help="缓存目录, 不指定则不启用: 输出 token 缓存 (sqlite) + 磁盘前缀缓存")
     p.add_argument("--sampler-rootfs", default=None, help="自定义采样的编译镜像 (tar, 由 wasm_sampler.py build-rootfs 生成, 与 qwen 的通用), 与 --cache-dir 一起指定后才能用请求的 sampler_cpp; 编译结果缓存在 <cache-dir>/wasm")
     p.add_argument("--wasm-tmp-dir", default="/dev/shm", help="自定义采样编译用的临时目录, 每次编译在这里解压一份编译镜像 (约 360MB), 用完删除")
     G_args = p.parse_args()

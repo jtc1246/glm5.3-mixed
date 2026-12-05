@@ -9,4 +9,5 @@ export CANN_HOME="${CANN_HOME:-/root/ascend-npu-test/cann/ascend-toolkit/latest}
 set +u
 source "$CANN_HOME/set_env.sh"
 set -u
+# ⚠️ 以下 --cache-dir / --sampler-rootfs 都是仓库外的本机路径, 其它环境需修改: sampler_rootfs.tar 从 https://github.com/jtc1246/glm5.3-mixed/releases/download/wasm/sampler_rootfs.tar.7z 下载后 7z x 解压, 不用自定义采样可去掉该参数
 exec python -u server.py --port 8001 --cache-dir ../glm53_cache --sampler-rootfs ../sampler_rootfs.tar

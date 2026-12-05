@@ -8,7 +8,7 @@
 
 ### 1. 启用
 
-需要两样资源: 编译 so 时的 WAMR 源码 (`WAMR_DIR`, 用 qwen 仓库内的 [resources/WAMR-2.4.5.tar.gz](https://github.com/jtc1246/qwen3.8_27b_reference/blob/main/resources/WAMR-2.4.5.tar.gz)), 运行服务时的编译镜像 `sampler_rootfs.tar` (与 qwen 的相同, [下载](https://github.com/jtc1246/qwen3.8_27b_reference/releases/download/wasm/sampler_rootfs.tar.7z))。启动参数:
+需要两样资源: 编译 so 时的 WAMR 源码 (`WAMR_DIR`, 仓库内 [resources/WAMR-2.4.5.tar.gz](../resources/WAMR-2.4.5.tar.gz), 上游 [bytecodealliance/wasm-micro-runtime WAMR-2.4.5](https://github.com/bytecodealliance/wasm-micro-runtime/releases/tag/WAMR-2.4.5)), 运行服务时的编译镜像 `sampler_rootfs.tar` ([sampler_rootfs.tar.7z 下载](https://github.com/jtc1246/glm5.3-mixed/releases/download/wasm/sampler_rootfs.tar.7z), 用 `7z x` 解压; 与 qwen 的镜像逐字节相同)。步骤见 README 的"环境与构建"。启动参数:
 
 | 参数 | 说明 |
 | --- | --- |

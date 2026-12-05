@@ -1,6 +1,6 @@
 # 引擎实现 (当前版)
 
-2026-12-02。本文只描述当前最新实现; 历史版本、被否决的方案与调优过程见 notes/opt_history.md, 分配与量化方案见 allocation_and_quant.md, 磁盘权重布局见 local_format.md。
+2026-12-02。本文只描述推理引擎 (前向) 的当前实现; 历史版本、被否决的方案与调优过程见 notes/opt_history.md, 分配与量化方案见 allocation_and_quant.md, 磁盘权重布局见 local_format.md。服务侧 (C++ 生成线程与 token 队列、采样快路径、磁盘前缀缓存 src/cache.h、函数调用状态机) 见 server.md, 自定义采样 (wasm) 见 custom_sampler.md。
 
 ## 1. 总览
 
@@ -20,7 +20,7 @@
 - **整 token CUDA Graph** (默认开, GLM_GRAPH=0 关): 4 个变体 (有/无 logits x 有/无 DSA 段), init 时捕获, 按 G_pos>=2048 选; 动态量 [token|pos|旗基准] 设备常驻, 每 token 一次 12B h2d
 - GPU 链: embed → 每层 [add_norm → qa+kva 合并 gemv (q4_K fp16 内积, split-k 版用于 o_proj) → q_b → rope+kv norm 融合入 KV 缓存 → (indexer 层) k 入缓存 + 打分 mma + radix top-2048 → q_latent (f32 标量) → k_attn_sel 8头/block x16 段 split + merge → uv 原位解码 → o_proj → gate gemv 直写映射 pinned + 尾字] → lm_head Q8_0 gemv
 - **DSA**: 打分 = `k_idx_score` (mma 版, 详见 §5), top-2048 = 3 轮 11/11/10bit 精确 radix select + 有序压缩 (tie 取小 t, 与 torch 语义一致), 单 query 版 9 个 kernel 全在 graph 内; 21 个 indexer 层算, 其余层复用 G_sel; n_tok<=2048 整链早退走因果全注意力
-- CPU (藏在 GPU/NPU 执行后面): sigmoid+bias top8 路由 (partial_sort, ~3µs) → 驻留专家查表 (映射 pinned [cnt|off x8|w x8], 零命中早退) → x 量化 qx8_avx512 (与片上 kernel 逐字节一致) → 发布 NPU → 收 8 芯 partial 归约 (零拷贝折入下一层 add_norm)
+- CPU (藏在 GPU/NPU 执行后面): sigmoid+bias top8 路由 (partial_sort, ~3µs) → 驻留专家查表 (映射 pinned [cnt|off x8|w x8], 零命中早退) → x 量化 qx8_avx512 (与片上 kernel 逐字节一致; CPU 无 AVX512 时用逐字节一致的 qx8_avx2) → 发布 NPU → 收 8 芯 partial 归约 (零拷贝折入下一层 add_norm)
 - NPU 每层链 (worker 整 token 预下发, 门铃挂在首 kernel): `k_gemm_w8gu2` (NI=16, 每核独吞一专家, 8 专家查表一次 launch) → `k_silu_qx8` (silu+h 量化融合) → `k_gemm_w8sp` (down 组合 gemv, per-sp 指针表一次算 8 专家 partial 和); 单芯链 ~158µs, u8 mmad W4A8
 - GPU↔CPU 热路径零 cuMemcpy/零 stream sync: gate/logits 走设备直写映射 pinned + k_flag 尾字, NPU 归约汇合 = k_spin_ge GPU doorbell 自旋
 
