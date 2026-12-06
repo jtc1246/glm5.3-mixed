@@ -13,6 +13,7 @@ import user_action
 EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
 TOK_VER = "jtc.glm_dsa.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
 TPL_VER = "jtc.one_name_then_paired_key_value_key_first.v1_0" # raw_output 的模板层协议标识 ([函数名, 参数名, 参数值, ...], 协议一致才能用)
+BW_MAX_LIMIT = 100 # backward_max_steps 的上限 (暂定)
 SAMPLING = dict(temperature=1.0, top_k=0, top_p=0.95, min_p=0.0, presence_penalty=0.0) # GLM 官方 generation_config, 客户端只能覆盖 temperature
 
 G_args = None
@@ -350,11 +351,17 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     sopt = body.get("sample_options") # 自定义采样的选项; enable_user_action: 允许 sample 里调用 get_user_action (经 websocket 让客户端参与, 见 user_action.py)
     if sopt is not None and not isinstance(sopt, dict):
         raise BadRequest("sample_options 必须是对象")
-    ua = (sopt or {}).get("enable_user_action", False)
-    if not isinstance(ua, bool):
-        raise BadRequest("sample_options.enable_user_action 必须是 true / false")
-    if ua and body.get("sampler_cpp") is None:
-        raise BadRequest("sample_options.enable_user_action 只能和 sampler_cpp 一起用")
+    ua, back = (sopt or {}).get("enable_user_action", False), (sopt or {}).get("enable_backward", False) # enable_backward: sample 返回 -n 表示回退 n 个 (openai 只发已确认的 token, 自定义输出改经 websocket 发)
+    for k, v in (("enable_user_action", ua), ("enable_backward", back)):
+        if not isinstance(v, bool):
+            raise BadRequest(f"sample_options.{k} 必须是 true / false")
+        if v and body.get("sampler_cpp") is None:
+            raise BadRequest(f"sample_options.{k} 只能和 sampler_cpp 一起用")
+    bw_max = (sopt or {}).get("backward_max_steps") # 回退模式必填: 最多回退的 token 数 [1, BW_MAX_LIMIT], 也是确认的滞后量
+    if back and (bw_max is None or isinstance(bw_max, bool) or not isinstance(bw_max, int) or not 1 <= bw_max <= BW_MAX_LIMIT):
+        raise BadRequest(f"开了 sample_options.enable_backward 时必须给 sample_options.backward_max_steps (整数, 1 ~ {BW_MAX_LIMIT}), 当前 {bw_max!r}")
+    if not back and bw_max is not None:
+        raise BadRequest("sample_options.backward_max_steps 只能和 enable_backward 一起用")
     if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
         sd = body.get("sampler_data")
         if sd is not None:
@@ -378,7 +385,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
     return {"ids": ids, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "tools": tools is not None, "tool_props": tool_props(tools),
-            "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data, "user_action": ua,
+            "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data, "user_action": ua, "backward": back, "bw_max": bw_max or 0, "wout": wasm is not None and not back,
             "log_experts": bool(body.get("log_experts")), "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -394,7 +401,7 @@ def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输�
     if len(p["ids"]) >= glm.ctx():
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
     n = 0
-    wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
+    wbuf = ctypes.create_string_buffer(4 << 20) if p["wout"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
     ua = p.get("ua")
     if ua is not None: # 用户交互: 生成期间绑定引擎的通道 (锁内, 生成完全结束后才解绑)
         ua.bind(0)
@@ -403,9 +410,9 @@ def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输�
     try:
         for tok in g:
             n += 1
-            if p["wasm"] and n == 1:
+            if p["wout"] and n == 1:
                 p["wasm_init_out"] = glm.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
-            yield tok, glm.wasm_out(n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
+            yield tok, glm.wasm_out(n, wbuf) if p["wout"] else None # 第 i 个 token 是第 i+1 次调用
     finally:
         g.close() # 取消并排空, 返回时生成已完全结束
         if ua is not None:
@@ -541,8 +548,8 @@ class Handler(BaseHTTPRequestHandler):
         if ahead > 0:
             log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
         ua = None
-        if p["user_action"]: # 用户交互: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
-            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2])
+        if p["user_action"] or p["backward"]: # 用户交互 / 回退: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
+            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2], p["user_action"], p["backward"], p["bw_max"])
         if stream or ua: # 先回响应头, 客户端排队期间也不会超时报错
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json; charset=utf-8")
@@ -593,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             n_out += 1
             last = tok
             dec.push(tok)
-            if p["wasm"]:
+            if p["wout"]:
                 souts.append(base64.b64encode(sout or b"").decode())
         dec.finish()
         save_output(dec, p)
@@ -610,7 +617,7 @@ class Handler(BaseHTTPRequestHandler):
         }
         if p["log_experts"]: # [token][75 层][8 个 uint8 专家 id], 从 start 位置起 (命中的没有); 最后一个输出 token 没做前向, 不在其中
             out["experts"] = {"start": glm.experts_start(), "data": base64.b64encode(glm.experts_data(0, glm.experts_n())).decode()}
-        if p["wasm"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
+        if p["wout"]: # 自定义采样的输出: init 一条 + 每 token 一条 (base64, 没写就是空串)
             out["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()
             out["sampler_outputs"] = souts
         self.send_json(200, out)
@@ -630,7 +637,7 @@ class Handler(BaseHTTPRequestHandler):
                 n_out += 1
                 field, new = dec.push(tok)
                 chunk = {**base, "choices": [{"index": 0, "delta": {field: new}, "finish_reason": None}]}
-                if p["wasm"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
+                if p["wout"]: # 自定义采样的输出 (base64, 没写就是空串); init 的输出挂在第一个 token 上 (不人造多余的消息)
                     chunk["sampler_output"] = base64.b64encode(sout or b"").decode()
                     if n_out == 1:
                         chunk["sampler_init_output"] = base64.b64encode(p.get("wasm_init_out") or b"").decode()

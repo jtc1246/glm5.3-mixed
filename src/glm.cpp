@@ -144,6 +144,7 @@ int G_exp_base = 0; // 记录起始位置 (= 前缀缓存命中位置, 命中的
 vector<int> G_gen_toks; // 本次生成的 prompt (容量 init 时预留)
 vector<int> G_gen_out; // 本次生成的输出 (presence_penalty 的 hist)
 vector<float> G_gen_lg; // 生成线程的 logits 缓冲
+vector<float> G_bw_lg; // 回退模式: 最近 backward_max_steps + 1 个位置的 logits, 第 p 个位置 (已算 p 个 token 之后的 logits) 在 [p % 项数], 按需扩大
 double now_s();
 double G_prof[8] = {}; // 相位累计秒: 0 attn+norm 1 route 2 发布 3 GPU专家/共享 4 等NPU 5 归约 6 dense 7 lm_head
 bool G_prof_on = false;
@@ -1300,10 +1301,28 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
     glm_prefill(G_gen_toks.data() + G_pos, n - G_pos, G_gen_lg.data());
     Cache::cache_pf_done(G_pos); // 输入点全部写完才开始生成 (取消时只收尾已算完的)
     G_gen_out.clear();
+    // 回退模式: sample 返回 -n 表示撤回最近 n 个 token; G_gen_out 是当前全部 token (含还可能被回退的), 只有前 committed 个 (已确认) 进队列给 python;
+    // 确认条件: 之后已有超过 bw_max 个 token, 或其后 (含自身) 有使状态 (思考 / 工具调用状态机) 变化的 token, 或生成结束; 输出 KV 也只写已确认的部分. 非回退模式每个 token 立即确认
+    bool back = wasm && (UserAction::G_chan[0].flags.load() & UserAction::F_BACK);
+    int bw_max = back ? UserAction::G_chan[0].bw_max : 0, ring = bw_max + 1; // backward_max_steps (python 已检查 1 ~ 100) / logits 环的项数
+    int base = G_pos, committed = 0; // base: 第一个输出 token 的位置
+    auto publish = [&](int upto) { // 确认到 upto 个 token, 新确认的入队
+        if (upto <= committed) return;
+        {
+            std::lock_guard<std::mutex> lk(G_gq_mu);
+            for (int j = committed; j < upto; j++) G_gq.push_back(G_gen_out[j]);
+        }
+        committed = upto;
+        G_gq_cv.notify_all();
+    };
+    if (back) {
+        if (G_bw_lg.size() < (size_t)ring * VOCAB) G_bw_lg.resize((size_t)ring * VOCAB);
+        memcpy(G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, G_gen_lg.data(), (size_t)VOCAB * 4);
+    }
     int in_think = G_ga.think;
     const int TC = 154843, TCE = 154844, AK = 154847, AKE = 154848, AV = 154849, AVE = 154850; // <tool_call> </tool_call> <arg_key> </arg_key> <arg_value> </arg_value>
     int tcs = 0; // 工具调用结构状态: 0 正常, 1 函数名, 2 参数名, 3 刚出 </arg_key>, 4 参数值, 5 刚出 </arg_value>, 6 刚出 </tool_call>
-    for (int i = 0; i < G_ga.max_new && !G_gen_cancel.load(); i++) {
+    while ((int)G_gen_out.size() < G_ga.max_new && !G_gen_cancel.load()) {
         int spec[4], ns = 0, allow_text = 1; // 当前位置的可采样集合 (普通文本 + spec), 按思考与工具调用状态机
         if (in_think) spec[ns++] = 154842;
         else if (tcs == 0) {
@@ -1333,9 +1352,28 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
         else { // 自定义采样 (fp16 logits 交给 wasm 的 sample)
             int tok = -1;
             bool ok = WasmSampler::sample(G_gen_lg.data(), tok); // 先算完再传参 (实参求值顺序不定, 不能嵌在调用里)
+            if (ok && tok < 0) { // 回退: 撤回最近 -tok 个 token (KV 按位置覆盖, 只需退回位置), 换回该位置的 logits 立即再采样一次
+                long long bw = -(long long)tok;
+                int avail = (int)G_gen_out.size() - committed;
+                if (!back || bw > bw_max || bw > avail) {
+                    if (!back) snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回了负数 %d (回退), 但本请求没有开启 sample_options.enable_backward", tok);
+                    else if (bw > bw_max) snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回 %d: 回退 %lld 个超过 backward_max_steps (%d)", tok, bw, bw_max);
+                    else snprintf(G_gen_err, sizeof(G_gen_err), "sample 返回 %d: 回退 %lld 个超过当前可回退的 %d 个 (已生成 %d, 已确认 %d)", tok, bw, avail, (int)G_gen_out.size(), committed);
+                    break;
+                }
+                G_gen_out.resize(G_gen_out.size() - bw);
+                G_pos -= (int)bw;
+                memcpy(G_gen_lg.data(), G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, (size_t)VOCAB * 4);
+                if (WasmSampler::pending_error()) { // 本次调用的输出超额被截断, 到此以出错结束
+                    snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::pending_error());
+                    break;
+                }
+                continue;
+            }
             t = wasm_check(ok, tok, spec, ns, allow_text);
             if (t < 0) break; // 出错: 原因已在 G_gen_err, 本请求到此结束 (已输出的 token 保留, 缓存照常收尾)
         }
+        int it0 = in_think, tcs0 = tcs;
         if (in_think && t == 154842) in_think = 0;
         else if (t == TC) tcs = 1;
         else if (t == AK) tcs = 2;
@@ -1344,19 +1382,18 @@ void gen_run() { // 一次完整生成 (gen_loop 每个任务调一次)
         else if (t == AVE) tcs = 5;
         else if (t == TCE) tcs = 6;
         G_gen_out.push_back(t);
-        {
-            std::lock_guard<std::mutex> lk(G_gq_mu);
-            G_gq.push_back(t);
-        }
-        G_gq_cv.notify_all();
+        int k = (int)G_gen_out.size();
+        publish(!back || in_think != it0 || tcs != tcs0 ? k : k - bw_max); // 状态变化的 token 不能回退: 它及之前的全部确认
         if (wasm && WasmSampler::pending_error()) { // 本 token 的输出超额被截断: token 已照常入队, 到此以出错结束
             snprintf(G_gen_err, sizeof(G_gen_err), "%s", WasmSampler::pending_error());
             break;
         }
         if (t == 154820 || t == 154827 || t == 154829) break; // 结束 token
         glm_step(t, G_gen_lg.data());
-        Cache::cache_out_flush(G_pos, false); // 输出 KV 定期后台追加
+        if (back) memcpy(G_bw_lg.data() + (size_t)(G_pos % ring) * VOCAB, G_gen_lg.data(), (size_t)VOCAB * 4);
+        Cache::cache_out_flush(std::min(G_pos, base + committed), false); // 输出 KV 定期后台追加 (回退模式只写已确认的)
     }
+    publish((int)G_gen_out.size()); // 生成结束 (含出错 / 取消): 剩下的全部确认
     Cache::cache_finish(G_gen_out.data(), (int)G_gen_out.size(), G_pos); // 写输出缓存点并等全部写完, 之后才报结束
     Npu::workers_run(false); // 请求结束: NPU worker 停靠 (下个请求发布工作时自动唤醒), 空闲不烧 CPU
 }
@@ -1431,13 +1468,15 @@ void glm_cancel() {
 }
 
 // 用户交互通道 (实现见 wasm_sampler.h 的 UserAction), 给 python 的 user_action.py 用; s 是槽 (本引擎只有 0)
-void glm_ua_bind(int s, uint32_t f) { UserAction::bind(s, f); } // glm_generate 之前
+void glm_ua_bind(int s, uint32_t f, int bw_max) { UserAction::bind(s, f, bw_max); } // glm_generate 之前
 void glm_ua_unbind(int s) { UserAction::unbind(s); } // 生成完全结束之后
 void glm_ua_conn(int s) { UserAction::G_chan[s].flags.fetch_or(UserAction::F_CONN); }
 uint32_t glm_ua_wait(int s, uint32_t last) { return UserAction::wait(s, last); }
 uint32_t glm_ua_req(int s, uint64_t* o) { return UserAction::req(s, o); }
 int glm_ua_cas(int s, uint32_t a, uint32_t b) { return UserAction::cas(s, a, b); }
 void glm_ua_done(int s, int64_t ret, uint64_t size) { UserAction::done(s, ret, size); }
+uint32_t glm_ua_owait(int s, uint32_t last) { return UserAction::owait(s, last); } // 回退模式: 等新的自定义输出发布
+int64_t glm_ua_out(int s, int idx, uint8_t* dst) { return UserAction::G_chan[s].ld.load() ? WasmSampler::out_get((uint32_t)idx, dst) : -1; } // 第 idx 次调用的自定义输出, 同 glm_wasm_out (统一带槽参数); 本次的 wasm 还没加载时 -1
 
 const char* glm_gen_error() { return G_gen_err; } // 生成结束 (glm_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
 
