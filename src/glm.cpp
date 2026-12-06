@@ -1386,6 +1386,7 @@ void glm_generate(const int* toks, int n, float temperature, int top_k, float to
         G_gq_cv.wait(lk, [] { return G_gen_done; }); // 等上一次完全退出 (正常结束, 或取消后收尾), 不会久等
         G_rng = seed;
         G_gen_cancel.store(0);
+        if (UserAction::closed(0)) G_gen_cancel.store(1); // 用户交互的请求在绑定之后、这里之前已取消
         G_itemp = temperature > 0 ? 1.0f / temperature : 0.0f;
         G_pos = 0; // 每次生成都是全新对话 (命中的前缀由 cache_begin 加载并设 G_pos)
         G_gen_toks.assign(toks, toks + n);
@@ -1418,7 +1419,25 @@ int glm_next(int* buf, int cap) {
     return m; // 0 = 生成结束
 }
 
-void glm_cancel() { G_gen_cancel.store(1); }
+void glm_ua_close(int s) { // 用户交互的请求取消 (websocket / openai 连接关闭; 只对已绑定的通道): 阻塞中的 get_user_action / 睡眠抛异常, 正在执行的 wasm 被打断, 生成停止
+    if (!UserAction::close(s)) return;
+    G_gen_cancel.store(1);
+    WasmSampler::interrupt();
+}
+
+void glm_cancel() {
+    G_gen_cancel.store(1);
+    glm_ua_close(0); // 用户交互模式下生成可能阻塞在 get_user_action, 一起唤醒, 否则 python 排空队列时会一直等
+}
+
+// 用户交互通道 (实现见 wasm_sampler.h 的 UserAction), 给 python 的 user_action.py 用; s 是槽 (本引擎只有 0)
+void glm_ua_bind(int s, uint32_t f) { UserAction::bind(s, f); } // glm_generate 之前
+void glm_ua_unbind(int s) { UserAction::unbind(s); } // 生成完全结束之后
+void glm_ua_conn(int s) { UserAction::G_chan[s].flags.fetch_or(UserAction::F_CONN); }
+uint32_t glm_ua_wait(int s, uint32_t last) { return UserAction::wait(s, last); }
+uint32_t glm_ua_req(int s, uint64_t* o) { return UserAction::req(s, o); }
+int glm_ua_cas(int s, uint32_t a, uint32_t b) { return UserAction::cas(s, a, b); }
+void glm_ua_done(int s, int64_t ret, uint64_t size) { UserAction::done(s, ret, size); }
 
 const char* glm_gen_error() { return G_gen_err; } // 生成结束 (glm_next 返回 0) 之后: 非空表示出错 (自定义采样), 内容是原因
 

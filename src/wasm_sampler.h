@@ -7,11 +7,16 @@
 // 超时是真实墙钟: 看门狗线程到点 wasm_runtime_terminate (需要 WAMR_BUILD_THREAD_MGR, 解释器在分支/调用处停下), 初始化 (全局构造到 sampler_init 返回) 5s, 每次 sample 0.5s;
 // 不用指令计数 (上限是 int, ~21 亿条 ≈ 2s, 放不下 5s); 直线型代码不经过分支检查点, 但函数体大小被 1MB 源码上限约束, 长时间执行必然有循环
 // 第一次加载模块时才初始化 WAMR 和看门狗线程, 不用自定义采样就不占任何资源; 编译时没有 WAMR (GLM_WAMR 未定义) 时接口照常存在, 加载直接报错
+#include <atomic>
+#include <climits>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+#include <unistd.h>
 #ifdef GLM_WAMR
-#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
@@ -23,6 +28,85 @@
 #endif
 
 namespace {
+
+// 用户交互 (请求的 sample_options.enable_user_action): sample 里的 get_user_action 经 python (websocket) 转给客户端; 每个槽一个通道 (本引擎单序列, 只有槽 0), 只用原子变量 + futex
+// native (生成线程) 填好请求后阻塞; python 的服务线程直接读写 wasm 线性内存 (native 给出的地址, 阻塞期间 wasm 不运行, 线性内存不会变) 后标记完成
+// st: 0 空闲 -> 1 已提交 -> 2 python 读写中 -> 3 请求已发给客户端、等客户端消息 -> 2 -> 4 完成 -> 0; 取消时 native 把 1 / 3 改成 5 (放弃) 后抛异常, 2 时等 python 做完
+// 绑定 (python 在生成开始前) 到解绑 (生成完全结束后) 之间通道属于该请求; 已取消或未绑定时 native 一律抛异常终止 wasm, 不会卡住生成线程
+namespace UserAction {
+
+const uint32_t F_BOUND = 1, F_CONN = 2, F_CLOSED = 4; // flags: 已绑定 (本次生成开了用户交互) / websocket 已连上 / 请求已取消
+const uint32_t S_IDLE = 0, S_POSTED = 1, S_BUSY = 2, S_WAIT = 3, S_DONE = 4, S_ABANDON = 5;
+
+struct Chan {
+    std::atomic<uint32_t> flags{0}, st{0};
+    std::atomic<uint32_t> ev{0}; // 提交请求 / 取消 / 解绑时 +1, python 服务线程在上面等
+    std::atomic<uint32_t> wk{0}; // 完成 / 取消 / 解绑时 +1, native (get_user_action / 睡眠) 在上面等
+    std::atomic<uint32_t> stage{0}; // 0 初始化阶段, 1 输出阶段 (第一次 sample 起)
+    uint64_t req[4] = {}; // native 地址: data, data_len, result, result_buf_size
+    int64_t ret = 0;
+    uint64_t res_size = 0;
+};
+Chan G_chan[1];
+
+long fx(std::atomic<uint32_t>& a, int op, uint32_t v, const timespec* ts = nullptr) { return syscall(SYS_futex, (uint32_t*)&a, op, v, ts, nullptr, 0); }
+void bump(std::atomic<uint32_t>& a) {
+    a.fetch_add(1);
+    fx(a, FUTEX_WAKE_PRIVATE, INT_MAX);
+}
+bool dead(Chan& C) { // 未绑定或已取消: native 必须终止 wasm
+    uint32_t f = C.flags.load();
+    return !(f & F_BOUND) || (f & F_CLOSED);
+}
+void bind(int s, uint32_t f) { // f 只看 F_CONN / F_CLOSED (绑定前 websocket 已连上 / 请求已取消: 加载时直接失败, 不做 prefill)
+    Chan& C = G_chan[s];
+    C.st.store(S_IDLE);
+    C.stage.store(0);
+    C.flags.store(F_BOUND | (f & (F_CONN | F_CLOSED)));
+    bump(C.ev);
+}
+void unbind(int s) {
+    Chan& C = G_chan[s];
+    C.flags.store(0);
+    bump(C.ev);
+    bump(C.wk);
+}
+bool close(int s) { // 取消 (只对已绑定的): 唤醒所有等待方; 返回是否已绑定
+    Chan& C = G_chan[s];
+    uint32_t f = C.flags.load();
+    do {
+        if (!(f & F_BOUND)) return false;
+    } while (!C.flags.compare_exchange_weak(f, f | F_CLOSED));
+    bump(C.ev);
+    bump(C.wk);
+    return true;
+}
+bool closed(int s) { return (G_chan[s].flags.load() & (F_BOUND | F_CLOSED)) == (F_BOUND | F_CLOSED); }
+uint32_t wait(int s, uint32_t last) { // python: 等 ev 不再是 last, 返回新值
+    Chan& C = G_chan[s];
+    uint32_t e;
+    while ((e = C.ev.load()) == last) fx(C.ev, FUTEX_WAIT_PRIVATE, e);
+    return e;
+}
+uint32_t req(int s, uint64_t* o) { // python: 当前状态 + 请求的 4 个值 (状态先读, native 是先写请求再置 1)
+    Chan& C = G_chan[s];
+    uint32_t st = C.st.load();
+    memcpy(o, C.req, sizeof(C.req));
+    return st;
+}
+int cas(int s, uint32_t a, uint32_t b) { // 成功后唤醒 native: 它在 2 (python 读写中) 时取消了, 要等离开 2 才能放弃
+    if (!G_chan[s].st.compare_exchange_strong(a, b)) return 0;
+    bump(G_chan[s].wk);
+    return 1;
+}
+void done(int s, int64_t ret, uint64_t size) {
+    Chan& C = G_chan[s];
+    C.ret = ret, C.res_size = size;
+    C.st.store(S_DONE);
+    bump(C.wk);
+}
+
+} // namespace UserAction
 
 namespace WasmSampler {
 
@@ -56,8 +140,76 @@ uint32_t G_offs_cap = 0;
 std::atomic<uint32_t> G_n_calls{0};
 uint64_t G_quota = 0; // 剩余输出额度
 char G_qerr[256] = {}; // 非空 = sample 输出超额被截断: 本 token 照常返回, 引擎在它之后以此报错结束
+bool G_ua = false; // 当前实例是用户交互模式 (加载时通道已绑定): 允许 UA 导入, sample 没有超时
+const char* UA_CANCELLED = "请求已取消 (websocket 或 openai 连接已关闭)";
 
 namespace WasmSamplerInternal {
+
+// 用户交互的 native 函数 (导入模块 env, 只有用户交互模式的模块能导入): 地址都是线性内存偏移, 自己检查范围; 出错用 wasm_runtime_set_exception 终止 wasm
+int32_t n_get_user_action(wasm_exec_env_t env, uint32_t a_data, uint64_t n_data, uint32_t a_res, uint64_t cap, uint32_t a_size) {
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    UserAction::Chan& C = UserAction::G_chan[(intptr_t)wasm_runtime_get_custom_data(inst)];
+    if (!C.stage.load()) {
+        wasm_runtime_set_exception(inst, "get_user_action 不能在 sampler_init 里调用");
+        return -3;
+    }
+    if (!wasm_runtime_validate_app_addr(inst, a_data, n_data) || !wasm_runtime_validate_app_addr(inst, a_res, cap) || !wasm_runtime_validate_app_addr(inst, a_size, 8)) return -3; // 越界: validate 已设好异常
+    if (UserAction::dead(C)) {
+        wasm_runtime_set_exception(inst, UA_CANCELLED);
+        return -3;
+    }
+    if (!(C.flags.load() & UserAction::F_CONN)) return -2;
+    C.req[0] = (uint64_t)wasm_runtime_addr_app_to_native(inst, a_data), C.req[1] = n_data;
+    C.req[2] = (uint64_t)wasm_runtime_addr_app_to_native(inst, a_res), C.req[3] = cap;
+    C.st.store(UserAction::S_POSTED);
+    UserAction::bump(C.ev);
+    while (true) {
+        uint32_t w = C.wk.load(), s = C.st.load();
+        if (s == UserAction::S_DONE) break;
+        if (UserAction::dead(C) && s != UserAction::S_BUSY && C.st.compare_exchange_strong(s, UserAction::S_ABANDON)) { // python 读写线性内存时 (2) 不能放弃, 等它做完
+            wasm_runtime_set_exception(inst, UA_CANCELLED);
+            return -3;
+        }
+        UserAction::fx(C.wk, FUTEX_WAIT_PRIVATE, w);
+    }
+    *(uint64_t*)wasm_runtime_addr_app_to_native(inst, a_size) = C.res_size;
+    int32_t r = (int32_t)C.ret;
+    C.st.store(UserAction::S_IDLE);
+    return r;
+}
+
+uint64_t n_time_us(wasm_exec_env_t) {
+    timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+void n_sleep_us(wasm_exec_env_t env, uint64_t us) {
+    wasm_module_inst_t inst = wasm_runtime_get_module_inst(env);
+    UserAction::Chan& C = UserAction::G_chan[(intptr_t)wasm_runtime_get_custom_data(inst)];
+    if (!C.stage.load()) {
+        wasm_runtime_set_exception(inst, "gs_sleep_us 不能在 sampler_init 里调用");
+        return;
+    }
+    uint64_t ddl = n_time_us(env) + (us < (1ull << 50) ? us : (1ull << 50)); // 上限约 35 年, 防溢出
+    while (true) {
+        uint32_t w = C.wk.load();
+        if (UserAction::dead(C)) {
+            wasm_runtime_set_exception(inst, UA_CANCELLED);
+            return;
+        }
+        uint64_t now = n_time_us(env);
+        if (now >= ddl) return;
+        timespec ts = {(time_t)((ddl - now) / 1000000), (long)((ddl - now) % 1000000 * 1000)}; // 相对超时; 取消时 wk 变化提前醒
+        UserAction::fx(C.wk, FUTEX_WAIT_PRIVATE, w, &ts);
+    }
+}
+
+NativeSymbol G_ua_syms[] = {
+    {"get_user_action", (void*)n_get_user_action, "(iIiIi)i", nullptr},
+    {"gs_time_us", (void*)n_time_us, "()I", nullptr},
+    {"gs_sleep_us", (void*)n_sleep_us, "(I)", nullptr},
+};
 
 // 看门狗: 每次 wasm 调用 (初始化按整体) 前 arm, 返回后 disarm; 到点 wasm_runtime_terminate 中断执行, 已超时的调用即使赶在边界返回也按超时算
 std::mutex G_wd_mu;
@@ -77,11 +229,11 @@ void wd_loop() {
     }
 }
 
-void wd_arm(int ms) {
+void wd_arm(int ms) { // ms < 0: 不限时 (用户交互模式的 sample), 只登记实例供取消时打断
     std::lock_guard<std::mutex> lk(G_wd_mu);
     G_wd_inst = G_inst;
     G_wd_fired = false;
-    G_wd_ddl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    G_wd_ddl = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms < 0 ? 3153600000000ll : ms); // 100 年
     G_wd_cv.notify_all();
 }
 
@@ -101,7 +253,7 @@ bool start() { // 第一次加载时: 初始化 WAMR + 看门狗线程
     args.mem_alloc_option.pool.heap_buf = pool;
     args.mem_alloc_option.pool.heap_size = POOL_BYTES;
     args.running_mode = Mode_Interp;
-    bool ok = pool != MAP_FAILED && wasm_runtime_full_init(&args);
+    bool ok = pool != MAP_FAILED && wasm_runtime_full_init(&args) && wasm_runtime_register_natives("env", G_ua_syms, sizeof(G_ua_syms) / sizeof(G_ua_syms[0]));
     if (ok) {
         wasm_runtime_set_log_level(WASM_LOG_LEVEL_ERROR);
         std::thread(wd_loop).detach();
@@ -208,15 +360,26 @@ bool load_impl(const uint8_t* wasm, uint32_t n, const uint8_t* cdata, uint64_t n
     memcpy(G_buf, wasm, n);
     G_mod = wasm_runtime_load(G_buf, n, G_err, sizeof(G_err));
     if (!G_mod) return false;
+    G_ua = UserAction::G_chan[0].flags.load() & UserAction::F_BOUND;
+    if (G_ua && UserAction::dead(UserAction::G_chan[0])) { // 用户交互的请求已取消: 不再初始化, 也不做 prefill
+        snprintf(G_err, sizeof(G_err), "%s", UA_CANCELLED);
+        return false;
+    }
     int n_imp = wasm_runtime_get_import_count(G_mod);
-    if (n_imp) {
+    for (int k = 0; k < n_imp; k++) { // 用户交互模式只允许 G_ua_syms 里的函数, 否则不允许任何导入
         wasm_import_t imp;
-        wasm_runtime_get_import_type(G_mod, 0, &imp);
-        snprintf(G_err, sizeof(G_err), "模块有 %d 个导入 (第一个 %s.%s), 不允许调用任何外部函数", n_imp, imp.module_name, imp.name);
+        wasm_runtime_get_import_type(G_mod, k, &imp);
+        bool ok = G_ua && imp.kind == WASM_IMPORT_EXPORT_KIND_FUNC && !strcmp(imp.module_name, "env");
+        int j = 0;
+        while (ok && j < 3 && strcmp(imp.name, G_ua_syms[j].symbol)) j++;
+        if (ok && j < 3) continue;
+        if (G_ua) snprintf(G_err, sizeof(G_err), "模块有不允许的导入 %s.%s (用户交互模式只允许 get_user_action / gs_time_us / gs_sleep_us)", imp.module_name, imp.name);
+        else snprintf(G_err, sizeof(G_err), "模块有 %d 个导入 (第一个 %s.%s), 不允许调用任何外部函数", n_imp, imp.module_name, imp.name);
         return false;
     }
     G_inst = wasm_runtime_instantiate(G_mod, WASM_STACK, 0, G_err, sizeof(G_err));
     if (!G_inst) return false;
+    wasm_runtime_set_custom_data(G_inst, (void*)0); // 通道下标 (单序列, 槽 0)
     G_env = wasm_runtime_create_exec_env(G_inst, WASM_STACK);
     if (!G_env) {
         snprintf(G_err, sizeof(G_err), "创建 exec env 失败");
@@ -305,8 +468,10 @@ bool sample(const float* logits, int& tok) { // tok: sample 的返回值 (未检
     memcpy(wasm_runtime_addr_app_to_native(G_inst, G_a_logits), logits, (uint64_t)VOCAB * 4); // f32 原样给 wasm; 用户代码可能 memory.grow, 每次重新换算地址
     G_quota += QUOTA_TOK; // 本 token 的输出额度 (未用完的累积)
     wasm_val_t r[1];
-    wd_arm(SAMPLE_TIMEOUT_MS);
-    bool ok = call(G_f_sample, 0, nullptr, r, "sample");
+    if (G_ua) UserAction::G_chan[0].stage.store(1);
+    wd_arm(G_ua ? -1 : SAMPLE_TIMEOUT_MS); // 用户交互模式没有超时, 取消时由 interrupt 打断
+    bool ok = !(G_ua && UserAction::dead(UserAction::G_chan[0])) && call(G_f_sample, 0, nullptr, r, "sample"); // 登记实例之后再看是否已取消, 与 interrupt 不会互相错过
+    if (!ok && G_ua && UserAction::dead(UserAction::G_chan[0])) snprintf(G_err, sizeof(G_err), "%s", UA_CANCELLED);
     if (wd_disarm()) {
         snprintf(G_err, sizeof(G_err), "sample 超时 (超过 %gs)", SAMPLE_TIMEOUT_MS / 1000.0);
         return false;
@@ -322,6 +487,11 @@ const char* pending_error() { // 最近一次 sample 输出被截断的待报错
 
 void unload() {
     if (G_ready == 1) WasmSamplerInternal::unload_impl();
+}
+
+void interrupt() { // 用户交互的请求取消 (python 线程调用): 打断正在执行的 wasm 调用 (纯计算死循环也能停下), 没有在执行则什么都不做
+    std::lock_guard<std::mutex> lk(WasmSamplerInternal::G_wd_mu);
+    if (WasmSamplerInternal::G_wd_inst) wasm_runtime_terminate(WasmSamplerInternal::G_wd_inst);
 }
 
 const char* error() { return G_err; }
@@ -342,6 +512,7 @@ bool sample(const float*, int& tok) {
     return false;
 }
 void unload() {}
+void interrupt() {}
 const char* error() { return G_err; }
 
 #endif

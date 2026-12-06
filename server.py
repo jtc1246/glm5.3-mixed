@@ -8,6 +8,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 import glm
 import glm_tok
 import wasm_sampler
+import user_action
 
 EFFORTS = ("low", "high", "max") # GLM 模板支持的 reasoning_effort (系统信息 "Reasoning Effort: Low/High/Max", 在序列最开头)
 TOK_VER = "jtc.glm_dsa.v1_0" # 函数调用 raw_token_ids 的 tokenizer 版本标识 (版本一致才能直接用回传的 token 重建)
@@ -346,6 +347,14 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     if seed is not None and not isinstance(seed, int):
         raise BadRequest("seed 必须是整数")
     wasm, wasm_data = None, None
+    sopt = body.get("sample_options") # 自定义采样的选项; enable_user_action: 允许 sample 里调用 get_user_action (经 websocket 让客户端参与, 见 user_action.py)
+    if sopt is not None and not isinstance(sopt, dict):
+        raise BadRequest("sample_options 必须是对象")
+    ua = (sopt or {}).get("enable_user_action", False)
+    if not isinstance(ua, bool):
+        raise BadRequest("sample_options.enable_user_action 必须是 true / false")
+    if ua and body.get("sampler_cpp") is None:
+        raise BadRequest("sample_options.enable_user_action 只能和 sampler_cpp 一起用")
     if body.get("sampler_cpp") is not None: # 自定义采样: C++ 源码 (接口见 wasm_sampler/prelude.h), 服务端编译成 wasm (有缓存), 代替内置采样; sampler_data: 交给 sampler_init 的二进制 (base64)
         sd = body.get("sampler_data")
         if sd is not None:
@@ -359,7 +368,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
                 raise BadRequest(f"sampler_data 解码后 {len(wasm_data)} 字节, 超过上限 {wasm_sampler.MAX_DATA}")
         t0 = time.time()
         try:
-            wasm = wasm_sampler.compile(body["sampler_cpp"])
+            wasm = wasm_sampler.compile(body["sampler_cpp"], ua)
         except wasm_sampler.CompileError as e:
             raise BadRequest(f"自定义采样编译失败: {e}")
         log(f"ℹ️ 自定义采样模块 {len(wasm)} 字节, 编译 (或读缓存) {time.time() - t0:.2f}s, sampler_data {len(wasm_data) if wasm_data else 0} 字节")
@@ -369,7 +378,7 @@ def build_prompt(body): # 锁外执行: 解析消息、拼 token (build_tokens)
     cache = glm.cache_plan(ids) if G_cache_dir is not None else None # 磁盘前缀缓存的缓存点 (消息边界)
     return {"ids": ids, "thinking": enable_thinking, "cont": cont, "cont_text": cont_out.get("text", ""), "cont_ids": cont_out.get("ids", []),
             "tools": tools is not None, "tool_props": tool_props(tools),
-            "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data,
+            "effort": effort, "sampling": sp, "seed": seed, "cache": cache, "wasm": wasm, "wasm_data": wasm_data, "user_action": ua,
             "log_experts": bool(body.get("log_experts")), "include_usage": bool(isinstance(so, dict) and so.get("include_usage"))}
 
 
@@ -386,12 +395,23 @@ def generate_tokens(p): # 生成器, 逐个返回 (token id, 自定义采样输�
         raise BadRequest(f"prompt 长度 {len(p['ids'])} 超出上下文 {glm.ctx()}")
     n = 0
     wbuf = ctypes.create_string_buffer(4 << 20) if p["wasm"] else None # 自定义输出的取数缓冲 (单次 ≤ 4MB)
-    for tok in glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
-                            tools=p["tools"], wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"]):
-        n += 1
-        if p["wasm"] and n == 1:
-            p["wasm_init_out"] = glm.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
-        yield tok, glm.wasm_out(n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
+    ua = p.get("ua")
+    if ua is not None: # 用户交互: 生成期间绑定引擎的通道 (锁内, 生成完全结束后才解绑)
+        ua.bind(0)
+    g = glm.generate(p["ids"], glm.ctx() - len(p["ids"]), thinking=p["thinking"], seed=(p["seed"] if p["seed"] is not None else random.getrandbits(63)), cache=p["cache"],
+                     tools=p["tools"], wasm=p["wasm"], wasm_data=p["wasm_data"], log_experts=p["log_experts"], **p["sampling"])
+    try:
+        for tok in g:
+            n += 1
+            if p["wasm"] and n == 1:
+                p["wasm_init_out"] = glm.wasm_out(0, wbuf) # sampler_init 的输出 (第一个 token 已出, 一定可用)
+            yield tok, glm.wasm_out(n, wbuf) if p["wasm"] else None # 第 i 个 token 是第 i+1 次调用
+    finally:
+        g.close() # 取消并排空, 返回时生成已完全结束
+        if ua is not None:
+            ua.unbind()
+    if ua is not None and ua.reason: # websocket / openai 连接关闭导致的取消
+        raise BadRequest(f"{ua.reason} (已生成 {n} 个 token)")
     err = glm.gen_error() # 自定义采样出错时生成提前结束: 非流式 400, 流式在已发出的 token 后发 error 事件
     if err is not None:
         raise BadRequest(f"自定义采样出错 (已生成 {n} 个 token): {err}")
@@ -469,16 +489,18 @@ def parse_tool_calls(toks, props): # 生成的函数调用段 -> OpenAI tool_cal
 
 class Handler(BaseHTTPRequestHandler):
     disable_nagle_algorithm = True # 流式每 token 一个小包; 本机回环实测开关无差别, 只是预防远程访问时 Nagle 与延迟 ACK 互锁
+    hdr_sent = False # 非流式的用户交互请求一开始就回了响应头 (要带 sampler-ws-url), 之后 send_json 只写正文
 
     def log_message(self, fmt, *args):
         pass
 
     def send_json(self, code, obj):
         data = json.dumps(obj, ensure_ascii=False).encode()
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
+        if not self.hdr_sent: # 已经回过响应头时 (状态码已是 200) 只写正文
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
         self.wfile.write(data)
 
     def send_error_json(self, code, msg):
@@ -490,6 +512,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self.path.rstrip("/") == "/health":
             self.send_json(200, {"status": "ok"})
+            return
+        if self.path.startswith("/sampler_ws/") and user_action.ws_handle(self, self.path[len("/sampler_ws/"):]): # 用户交互的 websocket, 连接期间一直在这里
             return
         self.send_error_json(404, f"未知路径 {self.path}")
 
@@ -516,11 +540,20 @@ class Handler(BaseHTTPRequestHandler):
             ahead = G_waiting - 1
         if ahead > 0:
             log(f"⏳ {rid[-8:]} 排队等待, 前面 {ahead} 个请求")
-        if stream: # 先回响应头, 客户端排队期间也不会超时报错
+        ua = None
+        if p["user_action"]: # 用户交互: 响应头一开始就带 websocket 地址 (非流式也提前回头, 之后出错也只能是 200 + error 正文)
+            ua = p["ua"] = user_action.Session(self.headers.get("Host") or "%s:%d" % self.connection.getsockname()[:2])
+        if stream or ua: # 先回响应头, 客户端排队期间也不会超时报错
             self.send_response(200)
-            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
-            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8" if stream else "application/json; charset=utf-8")
+            if stream:
+                self.send_header("Cache-Control", "no-cache")
+            if ua:
+                self.send_header("sampler-ws-url", ua.url)
             self.end_headers()
+            self.hdr_sent = not stream
+            if ua:
+                ua.watch(self.connection)
         try:
             with G_lock:
                 log(f"ℹ️ {rid[-8:]} 开始: prompt {len(p['ids'])} tokens, thinking={p['thinking']}{', 续写 ' + p['cont'] if p['cont'] else ''}{f', tools {len(p['tool_props'])}' if p['tools'] else ''}, effort={p['effort']}, {'自定义采样 (wasm)' if p['wasm'] else p['sampling']}, seed={p['seed']}")
@@ -529,17 +562,23 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.handle_normal(p, rid)
         except BadRequest as e:
-            if stream:
+            if ua and ua.reason: # 用户交互已取消: 两个连接都已被关闭, 不再写回
+                log(f"⚠️ {rid[-8:]} {e}")
+            elif stream:
                 self.write_sse({"error": {"message": str(e), "type": "invalid_request_error"}})
             else:
                 self.send_error_json(400, str(e))
         except (BrokenPipeError, ConnectionResetError):
             log(f"⚠️ {rid[-8:]} 客户端断开, 停止生成")
+            if ua: # 用户交互: openai 连接发送失败也是取消, 关闭 websocket
+                ua.cancel("openai 连接发送失败, 请求取消")
         except Exception as e:
             log(f"❌ {rid[-8:]} 推理失败: {e!r}")
-            if not stream:
+            if not stream and not (ua and ua.reason): # 用户交互已取消时连接已被关闭, 不再写回
                 self.send_error_json(500, f"推理失败: {e}")
         finally:
+            if ua:
+                ua.end()
             with G_queue_lock:
                 G_waiting -= 1
 
@@ -643,6 +682,7 @@ def main():
         log(f"ℹ️ 自定义采样: 编译镜像 {wasm_sampler.G_image}, 编译缓存 {wasm_sampler.G_dir}, 临时目录 {wasm_sampler.G_tmp}")
     glm_tok.load(G_args.tokenizer)
     glm.load(G_args.model_dir, G_args.gpu, cache_dir=G_cache_dir)
+    user_action.setup(glm.G_lib, "glm")
     server = ThreadingHTTPServer((G_args.host, G_args.port), Handler)
     server.daemon_threads = True
     log(f"✅ 全部加载完成 ({time.time() - t0:.1f}s), 模型 {G_args.model_name}, 上下文 {glm.ctx()}, 服务已启动 http://{G_args.host}:{server.server_address[1]}/v1")
