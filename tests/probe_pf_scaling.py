@@ -14,7 +14,7 @@ aux = np.full((T, 48), 0.01, dtype=np.float32)
 wrt = np.full(T * 8 + 8, 0.1, dtype=np.float32)
 y = np.zeros((T, D), dtype=np.float32)
 
-def run(ne, repeat=3):
+def run(ne, repeat=3, abl=0):
     counts = np.full(ne, T * 8 // ne, dtype=np.int32)
     counts[:T * 8 % ne] += 1
     offsets = np.concatenate(([0], np.cumsum(counts))).astype(np.int32)
@@ -22,18 +22,23 @@ def run(ne, repeat=3):
     etab[:ne, 0], etab[:ne, 1] = counts, offsets[:-1]
     tix = np.zeros(T * 8 + 8, dtype=np.int32)
     tix[:T * 8] = np.arange(T * 8) % T  # 每 token 恰好 8 个分配 (与真实路由约束一致, rout 反查表要求 <=8)
-    args = (0, 0, T, x.ctypes.data_as(ctypes.c_void_p), aux.ctypes.data_as(ctypes.c_void_p),
+    args = (0, abl << 8, T, x.ctypes.data_as(ctypes.c_void_p), aux.ctypes.data_as(ctypes.c_void_p),  # moe 高位 = 相位 ablation 掩码 (kernel 内解码)
             etab.ctypes.data_as(ctypes.c_void_p), tix.ctypes.data_as(ctypes.c_void_p),
             wrt.ctypes.data_as(ctypes.c_void_p), y.ctypes.data_as(ctypes.c_void_p))
     for i in range(repeat):
-        print(f'🔍 激活专家 {ne}, 每专家 {counts.min()}..{counts.max()} token, 总分配 {offsets[-1]}, 第 {i + 1} 次', file=__import__('sys').stderr, flush=True)
+        print(f'🔍 激活专家 {ne}, 每专家 {counts.min()}..{counts.max()} token, 总分配 {offsets[-1]}, abl={abl}, 第 {i + 1} 次', file=__import__('sys').stderr, flush=True)
         lib.glm_npu_pf_dbg(*args)
     if os.environ.get('PF_DUMP'):
         y.tofile(os.environ['PF_DUMP'])
 
 if os.environ.get('PF_DUMP'):
     run(244, 1)
+elif os.environ.get('PF_ABL'):  # 一次进程内扫多个 ablation 掩码 (配合 GLM_PF_TIME 看 gu/down 分段)
+    run(244, 1)
+    for a in os.environ['PF_ABL'].split(','):
+        run(244, 2, int(a, 0))
 else:
     run(8, 1)
     for ne in (244, 32, 8):
         run(ne)
+os._exit(0)  # NPU 常驻自旋线程会卡住正常退出
