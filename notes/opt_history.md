@@ -59,6 +59,8 @@
 
 ## 3. 否决与证伪记录 (省得再走一遍)
 
+- **prefill NPU 跨 shard 流水** (2026-12-07, 实现后回滚): 把 pf_gemm8 的旗语生命周期上提到 kernel 级 (arm/fini 一次)、shard 间不再 PIPE_ALL 排空, 让尾部 MTE3 写出与下一 shard 重叠。两个证伪点: ① 实测收益仅 down −0.4ms (−2%), 远低预期 — 块内 PIPE_ALL 与原子 RMW 地板才是主体; ② 打开后出现 per-(core,shard) 粒度的弥散错误 (~88 万元素), 且随编译产物时序时隐时现 (同逻辑换个二进制 20/20 通过) — 根因定位为 **Brcb/Gather 独立引擎与 V 队列不保序**: 调用开头 V 队列积压上一 shard 工作时, 本调用 epilogue 的 Brcb 可能在 Gather 写 xaT 之前抢跑读到旧值 (310P 笔记"源与 Brcb 相隔远时窗口极小可长期潜伏"的实例)。安全做法需要重构 sx 通路 (gu 预转置/预除 sx 表、down 废 Gather、Brcb 源全改 MTE2 落地数据) 换 ≤1ms, 不值得。调试工具沉淀: probe_pf_scaling 的 PF_ABL (kernel 相位 ablation 掩码, layer 高位) + PF_REF (逐次 dump 逐位压测) + 多掩码单进程扫描。
+
 - **down 紧凑写 + 芯内归并** (12-01, 实现并实测后回滚): 把 tixl.GetValue+原子加散射换成紧凑池顺序写, gemm 侧只省 ~0.2ms, 而归并必须把 partial 再读一遍 (25MB + y RMW ≈ +2.7ms 带宽硬成本), 净 −2.5ms 负优化。**结论: down 的固定成本在输出 DMA 描述符数量 (行数x列块) 和 epilogue 指令上, 散射形式无关紧要; 任何 pool+归并方案数学上注定劣于原子散射**。废弃 patch 为本地未入库存档 (tests/down_compact_experiment.patch); 旧 kernel 的参考基线可用 git 历史 8d73d1e 的构建 + tests/probe_pf_scaling.py 的 PF_DUMP 模式重建; 当前 kernel 的 probe 参考 dump 为 tests/pf_down_ref.f32 (本地未入库, 同样可随时用 PF_DUMP 再生)
 - **半 chunk 错层流水** (设计期否决): token 切半后 NPU 每专家权重搬运固定成本不随 token 减半 (~7ms), 半批 kernel ~15ms 而非 12, 上限 ~310-330; 跨 chunk 方案 (v18) 保持整批效率上限 ~380, 且设备缓冲零增加
 - **NPU 整层融合** (11-30): k_moe_layer 单 kernel + GM 槽位屏障 x3 实测 175µs vs 分链 158µs — 310P 预入队+FAST_LAUNCH 的 kernel 边界仅 ~5-7µs, 比核间 GM 屏障便宜, 链式小 kernel 不值得融合
