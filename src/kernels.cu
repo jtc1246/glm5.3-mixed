@@ -548,10 +548,10 @@ __global__ void k_silu_mul(const float* g, const float* u, __half* h, int n) {
 
 // rope + kv 子空间 norm 融合 (qwen k_qk_rope 同款思路) + Q8_0 量化写入; grid 18 x 128:
 // block 0..15 每块 4 头 q rope (interleave 读入, 去交织写出, 与官方 bit 一致); block 16 warp0: kva rope 段 (块 16/17); block 17: kva[0..512] rmsnorm (块 0..15)
-__device__ __forceinline__ void rope_kv_body(float* q, const float* kva, const float* w, uint8_t* cq, __half* cs, int pos, float eps, int b) {
+__device__ __forceinline__ void rope_kv_body(float* q, const float* kva, const float* w, uint8_t* cq, __half* cs, uint8_t* cq2, __half* cs2, int bnd, int pos, float eps, int b) {
     int lane = threadIdx.x & 31, wp = threadIdx.x >> 5;
-    int8_t* row = (int8_t*)cq + (size_t)pos * KV_DIM;
-    __half* srow = cs + (size_t)pos * (KV_DIM / 32);
+    int8_t* row = pos < bnd ? (int8_t*)cq + (size_t)pos * KV_DIM : (int8_t*)cq2 + (size_t)(pos - bnd) * KV_DIM; // KV host 分层: bnd 起落在 host 映射平面 (老路径 bnd=总容量, 恒走 GPU 平面)
+    __half* srow = pos < bnd ? cs + (size_t)pos * (KV_DIM / 32) : cs2 + (size_t)(pos - bnd) * (KV_DIM / 32);
     if (b < 16) {
         int h = b * 4 + wp;
         float inv = powf(THETA, -2.0f * lane / ROPE);
@@ -597,8 +597,8 @@ __device__ __forceinline__ void rope_kv_body(float* q, const float* kva, const f
     if (g8 == 0) srow[tid >> 3] = __float2half(amax / 127.0f);
 }
 
-__global__ void __launch_bounds__(128) k_rope_kv(float* q, const float* kva, const float* w, uint8_t* cq, __half* cs, const int* posp, float eps) {
-    rope_kv_body(q, kva, w, cq, cs, *posp, eps, blockIdx.x);
+__global__ void __launch_bounds__(128) k_rope_kv(float* q, const float* kva, const float* w, uint8_t* cq, __half* cs, uint8_t* cq2, __half* cs2, int bnd, const int* posp, float eps) {
+    rope_kv_body(q, kva, w, cq, cs, cq2, cs2, bnd, *posp, eps, blockIdx.x);
 }
 
 // kv_b 的 k 部分 (每头前 192 行) 加载时解码+转置成 f16 [h][512][192] (q_latent 行主序读); 磁盘仍 q4_K 不动
@@ -957,9 +957,9 @@ __global__ void __launch_bounds__(1024) k_norm_only_pf(const float* X, const flo
 }
 
 // rope+kv 入缓存批量版: grid (18, T), pos = pospf[t]; Q [T][16384] f32, KVA [T][576] f32
-__global__ void __launch_bounds__(128) k_rope_kv_pf(float* Q, const float* KVA, const float* w, uint8_t* cq, __half* cs, const int* pospf, float eps) {
+__global__ void __launch_bounds__(128) k_rope_kv_pf(float* Q, const float* KVA, const float* w, uint8_t* cq, __half* cs, uint8_t* cq2, __half* cs2, int bnd, const int* pospf, float eps) {
     int t = blockIdx.y;
-    rope_kv_body(Q + (uint64_t)t * 16384, KVA + (uint64_t)t * KV_DIM, w, cq, cs, pospf[t], eps, blockIdx.x);
+    rope_kv_body(Q + (uint64_t)t * 16384, KVA + (uint64_t)t * KV_DIM, w, cq, cs, cq2, cs2, bnd, pospf[t], eps, blockIdx.x);
 }
 
 __global__ void __launch_bounds__(128) k_qpack_pf(const float* Q, __half* QPH, float* QC, int T) { // grid (T, 64): q nope 段重排成 [h][T][192] half (批量 gemm 输入), rope 段直接透传进 QC
@@ -1159,6 +1159,92 @@ __global__ void __launch_bounds__(128) k_attn_pf_mma(const uint8_t* cache, const
         *(half2*)(OPH + (((uint64_t)(hg * AM_HG + g)) * T + t) * KV_LORA + col) = __floats2half2_rn(o[nt][0] * inv0, o[nt][1] * inv0);
         *(half2*)(OPH + (((uint64_t)(hg * AM_HG + g + 8)) * T + t) * KV_LORA + col) = __floats2half2_rn(o[nt][2] * inv1, o[nt][3] * inv1);
     }
+}
+
+// ==================== KV cache host 分层 (GLM_KV_CPU): 选中行先 gather 进显存 staging, attn 核零改动读 staging ====================
+// 行寻址: t < bnd 在 GPU 平面, 否则在 host 映射平面第 t-bnd 行; staging 行布局与平面相同
+
+__device__ __forceinline__ void kv_copy_row(const uint8_t* gq, const __half* gs, const uint8_t* hq, const __half* hs, int bnd, int t, uint8_t* dq, __half* ds) {
+    const uint32_t* sq = (const uint32_t*)(t < bnd ? gq + (size_t)t * KV_DIM : hq + (size_t)(t - bnd) * KV_DIM);
+    const uint32_t* ss = (const uint32_t*)(t < bnd ? gs + (size_t)t * (KV_DIM / 32) : hs + (size_t)(t - bnd) * (KV_DIM / 32));
+    int tid = threadIdx.x;
+    for (int i = tid; i < KV_DIM / 4; i += 128) ((uint32_t*)dq)[i] = sq[i];
+    if (tid < KV_DIM / 64) ((uint32_t*)ds)[tid] = ss[tid]; // scale 36B = 9 个 u32
+}
+
+// decode: 按 k_attn_sel 的枚举序 (<=2048 恒等 / sel) 拉行, 之后 attn 核读 staging + 恒等 sel
+__global__ void __launch_bounds__(128) k_kv_gather(const uint8_t* gq, const __half* gs, const uint8_t* hq, const __half* hs, int bnd, const int* sel, const int* posp, uint8_t* dq, __half* ds) {
+    int j = blockIdx.x;
+    int n_tok = *posp + 1;
+    int m = n_tok <= TOPSEL ? n_tok : TOPSEL;
+    if (j >= m) return;
+    int t = n_tok <= TOPSEL ? j : sel[j];
+    kv_copy_row(gq, gs, hq, hs, bnd, t, dq + (size_t)j * KV_DIM, ds + (size_t)j * (KV_DIM / 32));
+}
+
+// prefill: chunk 全部 query 的选中集求并 (bitmap) -> 前缀和 -> 唯一行升序 gather -> sel 重映射成 staging 下标
+__global__ void k_pfg_prefix(uint32_t* bm, int n) { // 恒等前缀 [0, n) 全部置位: 升序压缩后 rank==t, ident query (n_tok<=2048) 直读 staging 成立
+    int w = blockIdx.x * 128 + threadIdx.x;
+    if (w * 32 >= n) return;
+    int r = n - w * 32;
+    bm[w] = r >= 32 ? 0xFFFFFFFFu : (1u << r) - 1;
+}
+
+__global__ void k_pfg_mark(const int* SEL, const int* pospf, uint32_t* bm) { // grid (TOPSEL/128, T)
+    int t = blockIdx.y;
+    if (pospf[t] + 1 <= TOPSEL) return; // ident query 不走 sel
+    int v = SEL[(uint64_t)t * TOPSEL + blockIdx.x * 128 + threadIdx.x];
+    atomicOr(&bm[v >> 5], 1u << (v & 31));
+}
+
+__global__ void __launch_bounds__(1024) k_pfg_scan(const uint32_t* bm, int nw, uint32_t* wb) { // 单 block: wb[w] = 前面所有 word 的 popcount 和 (exclusive), wb[nw] = 总行数
+    __shared__ uint32_t sb[1024];
+    __shared__ uint32_t carry;
+    int tid = threadIdx.x;
+    if (tid == 0) carry = 0;
+    __syncthreads();
+    for (int base = 0; base < nw; base += 1024) {
+        int w = base + tid;
+        uint32_t v = w < nw ? (uint32_t)__popc(bm[w]) : 0;
+        sb[tid] = v;
+        __syncthreads();
+        for (int off = 1; off < 1024; off <<= 1) { // Hillis-Steele inclusive scan
+            uint32_t x = tid >= off ? sb[tid - off] : 0;
+            __syncthreads();
+            sb[tid] += x;
+            __syncthreads();
+        }
+        if (w < nw) wb[w] = carry + sb[tid] - v;
+        __syncthreads();
+        if (tid == 1023) carry += sb[1023];
+        __syncthreads();
+    }
+    if (tid == 0) wb[nw] = carry;
+}
+
+__global__ void k_pfg_list(const uint32_t* bm, const uint32_t* wb, int nw, int* list) { // 唯一行号升序列表 (gather 顺序)
+    for (int w = blockIdx.x * 128 + threadIdx.x; w < nw; w += gridDim.x * 128) {
+        uint32_t bits = bm[w], r = wb[w];
+        while (bits) {
+            int i = __ffs(bits) - 1;
+            list[r++] = w * 32 + i;
+            bits &= bits - 1;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_pfg_copy(const uint8_t* gq, const __half* gs, const uint8_t* hq, const __half* hs, int bnd, const int* list, const uint32_t* total, uint8_t* dq, __half* ds) {
+    int n = (int)*total; // 行数在设备侧 (wb[nw]), grid 固定 + grid-stride, 无需 host 同步
+    for (int r = blockIdx.x; r < n; r += gridDim.x)
+        kv_copy_row(gq, gs, hq, hs, bnd, list[r], dq + (size_t)r * KV_DIM, ds + (size_t)r * (KV_DIM / 32));
+}
+
+__global__ void k_pfg_remap(const int* SEL, const int* pospf, const uint32_t* bm, const uint32_t* wb, int* SELR) { // grid (TOPSEL/128, T)
+    int t = blockIdx.y;
+    if (pospf[t] + 1 <= TOPSEL) return;
+    uint64_t o = (uint64_t)t * TOPSEL + blockIdx.x * 128 + threadIdx.x;
+    int v = SEL[o];
+    SELR[o] = (int)(wb[v >> 5] + (uint32_t)__popc(bm[v >> 5] & ((1u << (v & 31)) - 1u)));
 }
 
 __global__ void __launch_bounds__(128) k_gemv_f32w_pf(const float* W, int k, int n, const __half* X, float* Y) { // grid (n/4, T): router/weights_proj 批量

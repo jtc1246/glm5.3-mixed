@@ -55,11 +55,11 @@ source $CANN_HOME/set_env.sh   # 必须, 否则 dlopen libacl_rt.so 失败
 python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|max] [--temp 0.7] [--raw]
 ```
 
-环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2/3` 输出相位分解 (≥2 时 prefill 强制串行); `GLM_CTX` 改 KV 容量 (默认 1048576)。
+环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2/3` 输出相位分解 (≥2 时 prefill 强制串行); `GLM_CTX` 改 KV 容量 (默认 1048576); `GLM_KV_CPU=1` + `GLM_KV_CPU_CTX=N` 把 KV 的后段 N 个 token 放到 host 内存 (此时 GLM_CTX 是 GPU 段、允许 0, 总容量为两者之和且 ≤1M, 详见 [docs/kv_cpu.md](docs/kv_cpu.md))。
 
 ## 目录
 
-- `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范), [server.md](docs/server.md) (OpenAI 兼容服务: API、自实现 tokenizer、token 拼接规则、缓存), [custom_sampler.md](docs/custom_sampler.md) (自定义采样), [accuracy.md](docs/accuracy.md) (与在线 API 的输出概率对比), [gpu_4090.md](docs/gpu_4090.md) (48G 4090 等其它显卡的适配情况, 代码在分支 `npu-net-4090-test`)
+- `docs/` — 设计文档: [allocation_and_quant.md](docs/allocation_and_quant.md) (显存分配与量化方案), [impl.md](docs/impl.md) (当前引擎实现: decode/prefill 路径、kernel、调度、性能), [local_format.md](docs/local_format.md) (纯二进制权重布局规范), [server.md](docs/server.md) (OpenAI 兼容服务: API、自实现 tokenizer、token 拼接规则、缓存), [custom_sampler.md](docs/custom_sampler.md) (自定义采样), [kv_cpu.md](docs/kv_cpu.md) (KV cache host 分层: 实现/验证/性能), [accuracy.md](docs/accuracy.md) (与在线 API 的输出概率对比), [gpu_4090.md](docs/gpu_4090.md) (48G 4090 等其它显卡的适配情况, 代码在分支 `npu-net-4090-test`)
 - `notes/` — 历史记录: [opt_history.md](notes/opt_history.md) (v1-v20 版本时间线、性能演进、否决/证伪方案、踩坑记录、设计期预算)
 - `src/` — 引擎源码 (扁平): `glm.cpp` (host 主体) + `kernels.cu` (CUDA) + `kernels_glm_npu.cpp` (Ascend C) + `npu.h` (8 芯调度 + 加载期专家 repack) + `repack.h` + `cu.h` + `cache.h` (磁盘前缀缓存) + `wasm_sampler.h` (自定义采样运行时); `compile.sh` 一键编译出 `libglm.so`
 - 仓库根的 python: `server.py` (OpenAI 兼容服务) + `glm.py` (libglm.so 的 ctypes 包装) + `glm_tok.py` / `glm_tok_uni.py` (自实现 tokenizer 与 Unicode 差异表) + `wasm_sampler.py` (自定义采样的编译与缓存, `wasm_sampler/` 是强制包含的 prelude 与示例) + `glm_chat.py` (命令行单次问答)

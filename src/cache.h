@@ -107,7 +107,10 @@ bool G_con = false; // glm_cache_init 成功
 char G_cdir[2048] = {};
 char G_cmodel[320] = {};
 CUdeviceptr G_ckv = 0, G_csc = 0, G_cidx = 0; // 引擎的三个缓存平面 (init 传入)
-uint64_t G_cctx = 0; // 平面的行容量 (G_ctx)
+uint64_t G_cctx = 0; // 总行容量 (G_ctx); idx 平面恒为此行数且全在 GPU
+uint64_t G_cgpu = 0; // KV 两平面在 GPU 的行数 (KV host 分层时 < G_cctx, 其余行在 host 平面)
+uint8_t* G_chkv = nullptr; // host 段两平面 (pinned, 行号从 G_cgpu 起)
+uint8_t* G_chsc = nullptr;
 
 struct Job { // 写盘队列的一项 (自包含, 生成线程准备好一切, 写盘线程只做 IO)
     int kind; // 0 = 子段数据 (写 path 的 off 处, trunc 时先清空), 1 = 收尾 (写 path 的 metadata 文本; rename_to 非空则整目录改名过去)
@@ -378,25 +381,39 @@ void wait_writes() { // 生成线程: 等队列全部写完
 
 // ---------------- 生成线程侧: 拷出 / 加载 ----------------
 
-// 子段 [a, b) 从 GPU 拷出到 buf (布局见文件头注释); 行区间在三个平面里都是连续的
+// 子段 [a, b) 拷出到 buf (布局见文件头注释); 行区间在三个平面里都是连续的; KV 两平面按 G_cgpu 行分界拆成 GPU d2h + host memcpy
 void gather(int a, int b, uint8_t* buf) {
     size_t m = b - a, o = 0;
-    for (int l = 0; l < C_NL; l++, o += m * C_KVD) Cu::d2h(buf + o, G_ckv + ((uint64_t)l * G_cctx + a) * C_KVD, m * C_KVD);
-    for (int l = 0; l < C_NL; l++, o += m * C_SC) Cu::d2h(buf + o, G_csc + ((uint64_t)l * G_cctx + a) * C_SC, m * C_SC);
+    if (b > (int)G_cgpu) Cu::sync(); // host 段行是 kernel 零拷贝写的, 读前清掉在飞写入
+    auto plane = [&](CUdeviceptr gbase, const uint8_t* hbase, int i, size_t w) {
+        int ge = b < (int)G_cgpu ? b : (int)G_cgpu;
+        if (a < ge) Cu::d2h(buf + o, gbase + ((uint64_t)i * G_cgpu + a) * w, (size_t)(ge - a) * w);
+        int h0 = a > (int)G_cgpu ? a : (int)G_cgpu;
+        if (h0 < b) memcpy(buf + o + (size_t)(h0 - a) * w, hbase + ((uint64_t)i * (G_cctx - G_cgpu) + h0 - G_cgpu) * w, (size_t)(b - h0) * w);
+        o += m * w;
+    };
+    for (int l = 0; l < C_NL; l++) plane(G_ckv, G_chkv, l, C_KVD);
+    for (int l = 0; l < C_NL; l++) plane(G_csc, G_chsc, l, C_SC);
     for (int s = 0; s < C_NIDX; s++, o += m * C_IHD) Cu::d2h(buf + o, G_cidx + ((uint64_t)s * G_cctx + a) * C_IHD, m * C_IHD);
 }
 
-// gather 的反向 (加载): 子段行区间 [t, t+len) 的段内字节范围 [a, b) 上传 GPU, buf 指向该范围的数据; 与各平面块求交 (两侧都连续)
+// gather 的反向 (加载): 子段行区间 [t, t+len) 的段内字节范围 [a, b) 写回, buf 指向该范围的数据; 与各平面块求交 (两侧都连续)
+// KV 两平面块内再按 G_cgpu 行分界拆成 GPU h2d + host memcpy; idx 平面 (hbase 空) 恒全 GPU
 void scatter_range(int t, int len, size_t a, size_t b, const uint8_t* buf) {
     size_t o = 0;
-    auto blk = [&](CUdeviceptr base, int i, size_t w) { // 平面第 i 块: 段内字节区间 [o, o + len*w)
+    auto blk = [&](CUdeviceptr gbase, uint8_t* hbase, int i, size_t w, uint64_t gstride) { // 平面第 i 块: 段内字节区间 [o, o + len*w)
         size_t s = std::max(a, o), e = std::min(b, o + (size_t)len * w);
-        if (s < e) Cu::h2d(base + ((uint64_t)i * G_cctx + t) * w + (s - o), buf + (s - a), e - s);
+        if (s < e) {
+            size_t h0 = !hbase || t + len <= (int)G_cgpu ? e : (t >= (int)G_cgpu ? o : o + ((size_t)G_cgpu - t) * w); // 块内 host 段起始字节 (无 host 段取 e)
+            size_t cut = h0 < s ? s : (h0 > e ? e : h0);
+            if (s < cut) Cu::h2d(gbase + ((uint64_t)i * gstride + t) * w + (s - o), buf + (s - a), cut - s);
+            if (cut < e) memcpy(hbase + ((uint64_t)i * (G_cctx - G_cgpu) + (t >= (int)G_cgpu ? (uint64_t)t - G_cgpu : 0)) * w + (cut - h0), buf + (cut - a), e - cut);
+        }
         o += (size_t)len * w;
     };
-    for (int l = 0; l < C_NL; l++) blk(G_ckv, l, C_KVD);
-    for (int l = 0; l < C_NL; l++) blk(G_csc, l, C_SC);
-    for (int s = 0; s < C_NIDX; s++) blk(G_cidx, s, C_IHD);
+    for (int l = 0; l < C_NL; l++) blk(G_ckv, G_chkv, l, C_KVD, G_cgpu);
+    for (int l = 0; l < C_NL; l++) blk(G_csc, G_chsc, l, C_SC, G_cgpu);
+    for (int s = 0; s < C_NIDX; s++) blk(G_cidx, nullptr, s, C_IHD, G_cctx);
 }
 
 // 把 [a, b) 按 SUB_TOK 切成若干子段拷出并入队 (追加到 path 的 off 处); segs 记录子段长度; 返回写入的补齐总字节
@@ -479,7 +496,7 @@ bool load_point(const char* dir, const Meta& m) { // 读 kvcache.bin 上传 GPU:
 
 // ---------------- 对 glm.cpp 的接口 ----------------
 
-void cache_init(const char* dir, const char* model, CUdeviceptr kv, CUdeviceptr sc, CUdeviceptr idx, uint64_t ctx, int n_layer, int kv_dim, int n_idx, int idx_hd) {
+void cache_init(const char* dir, const char* model, CUdeviceptr kv, CUdeviceptr sc, CUdeviceptr idx, uint64_t ctx, uint64_t gpu_rows, uint8_t* hkv, uint8_t* hsc, int n_layer, int kv_dim, int n_idx, int idx_hd) {
     if (n_layer != C_NL || kv_dim != C_KVD || n_idx != C_NIDX || idx_hd != C_IHD) {
         fprintf(stderr, "❌ 前缀缓存文件格式维度与引擎不符\n");
         _Exit(1);
@@ -490,6 +507,9 @@ void cache_init(const char* dir, const char* model, CUdeviceptr kv, CUdeviceptr 
     G_csc = sc;
     G_cidx = idx;
     G_cctx = ctx;
+    G_cgpu = gpu_rows;
+    G_chkv = hkv;
+    G_chsc = hsc;
     G_cw_th = std::thread(writer_loop);
     for (auto& t : G_rd_th) t = std::thread(reader_loop);
     G_con = true;

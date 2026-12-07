@@ -47,6 +47,13 @@ const int NORM_F = D + D + Q_LORA + KV_LORA; // norms.f32.bin 每层 float 数
 string G_dir;
 CUdeviceptr G_embed = 0, G_lmq8 = 0, G_norms = 0, G_gate = 0;
 CUdeviceptr G_attn = 0, G_shared = 0, G_dense = 0, G_kvbt = 0, G_cache = 0, G_cscale = 0; // KV = Q8_0: 量化值/块 scale 两平面
+int G_kv_gpu = 0, G_kv_cpu = 0; // KV host 分层 (GLM_KV_CPU=1 + GLM_KV_CPU_CTX): GPU 段 / host 段行数, G_ctx = 两者之和; G_kv_cpu=0 即全 GPU 老路径
+uint8_t* G_hkvq = nullptr; // host 段两平面 (pinned 映射, kernel 零拷贝读写): [78][G_kv_cpu][576] / [78][G_kv_cpu][36]
+uint8_t* G_hkvs = nullptr;
+CUdeviceptr G_hkvq_d = 0, G_hkvs_d = 0;
+CUdeviceptr G_stq = 0, G_sts = 0, G_selid = 0; // 选中行 staging 两平面 (attn 核当 cache 读) + decode 恒等 sel
+CUdeviceptr G_pfbm = 0, G_pfwb = 0, G_pflist = 0, P_selr = 0; // prefill 并集 gather: bitmap / 前缀 popcount / 唯一行列表 / 重映射 sel (front 内即产即用, 单份)
+CUfunction F_kv_gather, F_pfg_prefix, F_pfg_mark, F_pfg_scan, F_pfg_list, F_pfg_copy, F_pfg_remap;
 int G_max_layers = N_LAYER;
 CUfunction F_add_extra, F_quant8, F_w4a8, F_copyf, F_flag, F_quant_q8_0, F_gemv_q8_0, F_repack_q8, F_dq_kvb_t, F_gemv_q4k2, F_gemv_q4k_sk, F_gemv_glu;
 CUfunction F_gemv_q4k, F_gemv_f16, F_gemv_f32w, F_gemv_i4, F_add_norm, F_norm_only, F_embed, F_silu_mul, F_rope, F_q_latent, F_attn, F_attn_uv;
@@ -324,9 +331,11 @@ void attention(int L) {
     p3(2, t3);
     pa(0, tp);
     CUdeviceptr posp = G_dyn + 4;
-    CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM; // Q8_0 量化值平面 (1B/维)
-    CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2; // 块 scale 平面 (fp16)
-    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, posp, EPS_SUB); // rope + kv norm 融合 + Q8_0 量化
+    CUdeviceptr cache_l = G_cache + (uint64_t)L * G_kv_gpu * KV_DIM; // Q8_0 量化值平面 (1B/维)
+    CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_kv_gpu * (KV_DIM / 32) * 2; // 块 scale 平面 (fp16)
+    CUdeviceptr hq_l = G_kv_cpu ? G_hkvq_d + (uint64_t)L * G_kv_cpu * KV_DIM : cache_l; // host 段平面 (老路径传 GPU 平面, kernel 恒不触碰)
+    CUdeviceptr hs_l = G_kv_cpu ? G_hkvs_d + (uint64_t)L * G_kv_cpu * (KV_DIM / 32) * 2 : cs_l;
+    Cu::launch(F_rope, 18, 1, 128, G_q, G_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, hq_l, hs_l, G_kv_gpu, posp, EPS_SUB); // rope + kv norm 融合 + Q8_0 量化
     pa(1, tp);
     if (G_idx_own[L] >= 0) { // DSA indexer: k 入缓存 (任何 ctx 都要); 打分+top2048 只在长 ctx 段 (G_dsa_seg)
         int s = G_idx_own[L];
@@ -357,7 +366,12 @@ void attention(int L) {
     CUdeviceptr kvb = base + OFF_KVB; // uv 用 q4_K 原位; q_latent 用加载时转置的 f16 k 部分
     Cu::launch(F_q_latent, N_HEAD * KV_LORA / 8, 1, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, G_q, G_qc);
     pa(2, tp);
-    Cu::launch(F_attn, N_HEAD / 8, 16, 128, cache_l, cs_l, G_qc, posp, SCALE, G_sel, G_po, G_pml); // split: 8 头/block x 16 段
+    CUdeviceptr aq = cache_l, as = cs_l, asel = G_sel;
+    if (G_kv_cpu) { // 选中行 (或 <=2048 恒等前缀) 拉进 staging, attn 核读 staging + 恒等 sel, 核零改动
+        Cu::launch(F_kv_gather, TOPSEL, 1, 128, cache_l, cs_l, hq_l, hs_l, G_kv_gpu, G_sel, posp, G_stq, G_sts);
+        aq = G_stq, as = G_sts, asel = G_selid;
+    }
+    Cu::launch(F_attn, N_HEAD / 8, 16, 128, aq, as, G_qc, posp, SCALE, asel, G_po, G_pml); // split: 8 头/block x 16 段
     Cu::launch(F_attn_mrg, N_HEAD, 1, 128, G_po, G_pml, posp, G_olat);
     pa(3, tp);
     Cu::launch(F_attn_uv, 256 / 4, N_HEAD, 128, kvb, RB_KVL, G_olat, G_att16);
@@ -534,14 +548,16 @@ void pf_front(PfCtx& c, int L) { // 一层的 GPU 段 (attn 链 + 残差; moe �
         double tp = G_prof_lv ? now_s() : 0, tp2 = tp;
         CUdeviceptr base = G_attn + ATTN_L * L;
         CUdeviceptr norms_l = G_norms + (uint64_t)NORM_F * 4 * L;
-        CUdeviceptr cache_l = G_cache + (uint64_t)L * G_ctx * KV_DIM;
-        CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_ctx * (KV_DIM / 32) * 2;
+        CUdeviceptr cache_l = G_cache + (uint64_t)L * G_kv_gpu * KV_DIM;
+        CUdeviceptr cs_l = G_cscale + (uint64_t)L * G_kv_gpu * (KV_DIM / 32) * 2;
+        CUdeviceptr hq_l = G_kv_cpu ? G_hkvq_d + (uint64_t)L * G_kv_cpu * KV_DIM : cache_l;
+        CUdeviceptr hs_l = G_kv_cpu ? G_hkvs_d + (uint64_t)L * G_kv_cpu * (KV_DIM / 32) * 2 : cs_l;
         Cu::launch(F_addnorm_pf, T, 1, 1024, px, (CUdeviceptr)0, (CUdeviceptr)0, norms_l, P_xh, D, EPS_LN);
         Cu::launch(F_gemm_q4k, gT, (2048 + 63) / 64, 128, base, RB_D, D, 2048, P_xh, T, P_qa);
         Cu::launch(F_gemm_q4k, gT, (576 + 63) / 64, 128, base + OFF_KVA, RB_D, D, 576, P_xh, T, P_kva);
         Cu::launch(F_norm_only_pf, T, 1, 1024, P_qa, norms_l + (uint64_t)(D + D) * 4, P_qah, Q_LORA, EPS_SUB);
         Cu::launch(F_gemm_q4k, gT, 16384 / 64, 128, base + OFF_QB, RB_QL, Q_LORA, 16384, P_qah, T, P_q);
-        Cu::launch(F_rope_pf, 18, T, 128, P_q, P_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, ppos, EPS_SUB);
+        Cu::launch(F_rope_pf, 18, T, 128, P_q, P_kva, norms_l + (uint64_t)(D + D + Q_LORA) * 4, cache_l, cs_l, hq_l, hs_l, G_kv_gpu, ppos, EPS_SUB);
         if (G_prof_lv >= 2) ppf(5, tp2); // 投影+rope
         if (G_idx_own[L] >= 0) { // indexer: k 入缓存 + (需要时) 每 query 的 top-2048
             int s = G_idx_own[L];
@@ -574,7 +590,19 @@ void pf_front(PfCtx& c, int L) { // 一层的 GPU 段 (attn 链 + 残差; moe �
         Cu::launch3(F_qpack_pf, (unsigned)T, N_HEAD, 1, 128, P_q, P_qph, P_qc, T); // q nope -> [h][T][192] half, rope 透传进 QC
         Cu::launch3(F_f16w_bh, gT, KV_LORA / 64, N_HEAD, 128, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2, 192, KV_LORA, P_qph, T, P_qc, (uint64_t)KV_LORA * 192, (uint64_t)T * 192, (uint64_t)KV_DIM, (uint64_t)N_HEAD * KV_DIM); // q_latent: 64 头批量 mma, 直写 QC 交错布局
         ppg(0, tp3);
-        Cu::launch(G_attn_mma ? F_attn_mma : F_attn_pf, G_attn_mma ? 4 : N_HEAD / 8, T, 128, cache_l, cs_l, P_qc, ppos, SCALE, P_sel[c.bi], P_oph, T);
+        CUdeviceptr aq = cache_l, as = cs_l, asel = P_sel[c.bi];
+        if (G_kv_cpu) { // 并集 gather: 恒等前缀 + 非 ident query 的 sel 全部置进 bitmap -> 前缀和 -> 唯一行升序拉进 staging -> sel 重映射
+            int nw = (G_ctx + 31) / 32, pfx = p0 + T < TOPSEL ? p0 + T : TOPSEL;
+            Cu::ck(cuMemsetD8Async(G_pfbm, 0, (uint64_t)nw * 4, Cu::G_stream), "memset pfbm");
+            Cu::launch(F_pfg_prefix, ((unsigned)(pfx + 31) / 32 + 127) / 128, 1, 128, G_pfbm, pfx);
+            if (p0 + T > TOPSEL) Cu::launch3(F_pfg_mark, TOPSEL / 128, (unsigned)T, 1, 128, P_sel[c.bi], ppos, G_pfbm);
+            Cu::launch(F_pfg_scan, 1, 1, 1024, G_pfbm, nw, G_pfwb);
+            Cu::launch(F_pfg_list, 256, 1, 128, G_pfbm, G_pfwb, nw, G_pflist);
+            Cu::launch(F_pfg_copy, 2048, 1, 128, cache_l, cs_l, hq_l, hs_l, G_kv_gpu, G_pflist, G_pfwb + (uint64_t)nw * 4, G_stq, G_sts);
+            if (p0 + T > TOPSEL) Cu::launch3(F_pfg_remap, TOPSEL / 128, (unsigned)T, 1, 128, P_sel[c.bi], ppos, G_pfbm, G_pfwb, P_selr);
+            aq = G_stq, as = G_sts, asel = P_selr;
+        }
+        Cu::launch(G_attn_mma ? F_attn_mma : F_attn_pf, G_attn_mma ? 4 : N_HEAD / 8, T, 128, aq, as, P_qc, ppos, SCALE, asel, P_oph, T);
         ppg(1, tp3);
         Cu::launch3(F_q4k_bh, gT, 256 / 64, N_HEAD, 128, base + OFF_KVB + 192 * RB_KVL, RB_KVL, KV_LORA, 256, P_oph, T, P_att, (uint64_t)KVB_N / N_HEAD * RB_KVL, (uint64_t)T * KV_LORA, (uint64_t)256, (uint64_t)16384); // uv: 64 头批量 mma, 直写 ATT half
         ppg(2, tp3);
@@ -792,6 +820,13 @@ void glm_init(const char* dir, int gpu) {
     F_addnorm_pf = Cu::func("k_addnorm_pf");
     F_norm_only_pf = Cu::func("k_norm_only_pf");
     F_rope_pf = Cu::func("k_rope_kv_pf");
+    F_kv_gather = Cu::func("k_kv_gather");
+    F_pfg_prefix = Cu::func("k_pfg_prefix");
+    F_pfg_mark = Cu::func("k_pfg_mark");
+    F_pfg_scan = Cu::func("k_pfg_scan");
+    F_pfg_list = Cu::func("k_pfg_list");
+    F_pfg_copy = Cu::func("k_pfg_copy");
+    F_pfg_remap = Cu::func("k_pfg_remap");
     F_qpack_pf = Cu::func("k_qpack_pf");
     F_f16w_bh = Cu::func("k_gemm_f16w_bh");
     F_q4k_bh = Cu::func("k_gemm_q4k_bh");
@@ -846,8 +881,24 @@ void glm_init(const char* dir, int gpu) {
     G_kvbt = Cu::alloc((uint64_t)N_LAYER * N_HEAD * KV_LORA * 192 * 2); // kv_b k 部分转置 f16 常驻 (~0.98GB)
     for (int L = 0; L < N_LAYER; L++) Cu::launch(F_dq_kvb_t, KV_LORA, N_HEAD, 128, G_attn + ATTN_L * L + OFF_KVB, RB_KVL, G_kvbt + (uint64_t)L * N_HEAD * KV_LORA * 192 * 2);
     if (getenv("GLM_CTX")) G_ctx = atoi(getenv("GLM_CTX"));
-    if (G_ctx < 4096) G_ctx = 4096;
+    const char* kvsw = getenv("GLM_KV_CPU");
+    if (kvsw && atoi(kvsw) == 1) { // KV host 分层: GLM_CTX 变为 GPU 段 (允许 0), GLM_KV_CPU_CTX 是 host 段, 总容量 = 两者之和
+        const char* kcc = getenv("GLM_KV_CPU_CTX");
+        if (!kcc) { fprintf(stderr, "❌ GLM_KV_CPU=1 需要同时设置 GLM_KV_CPU_CTX (host 段 token 数)\n"); _Exit(1); }
+        G_kv_cpu = atoi(kcc);
+        if (G_kv_cpu < 1) { fprintf(stderr, "❌ GLM_KV_CPU_CTX 必须 >= 1 (host 段不允许为 0)\n"); _Exit(1); }
+        if (G_ctx < 0) { fprintf(stderr, "❌ GLM_CTX (GPU 段) 不能为负\n"); _Exit(1); }
+        if ((int64_t)G_ctx + G_kv_cpu > 1048576) { fprintf(stderr, "❌ GPU 段 (GLM_CTX=%d%s) + host 段 (%d) = %lld 超过模型上限 1048576\n", G_ctx, getenv("GLM_CTX") ? "" : ", 未设置时默认 1048576, 该模式下请显式设置", G_kv_cpu, (long long)G_ctx + G_kv_cpu); _Exit(1); }
+        G_kv_gpu = G_ctx;
+        G_ctx += G_kv_cpu;
+        if (G_ctx < 4096) { fprintf(stderr, "❌ 总 KV 容量 %d 太小 (至少 4096)\n", G_ctx); _Exit(1); }
+    } else {
+        if (getenv("GLM_KV_CPU_CTX")) { fprintf(stderr, "❌ 设置了 GLM_KV_CPU_CTX 但没有 GLM_KV_CPU=1\n"); _Exit(1); }
+        if (G_ctx < 4096) G_ctx = 4096;
+        G_kv_gpu = G_ctx;
+    }
     fprintf(stderr, "ℹ️ KV 容量 %d tokens (Q8_0 KV %.1fGB + indexer fp8 %.1fGB)\n", G_ctx, (uint64_t)N_LAYER * G_ctx * (KV_DIM + (KV_DIM / 32) * 2) / 1e9, (uint64_t)N_IDX * G_ctx * IDX_HD / 1e9);
+    if (G_kv_cpu) fprintf(stderr, "ℹ️ KV host 分层: GPU %d + 内存 %d tokens (host 平面 %.1fGB pinned, staging %.1fGB 显存)\n", G_kv_gpu, G_kv_cpu, (uint64_t)N_LAYER * G_kv_cpu * (KV_DIM + (KV_DIM / 32) * 2) / 1e9, (double)std::min((uint64_t)G_ctx, (uint64_t)PF_T * TOPSEL + TOPSEL) * (KV_DIM + (KV_DIM / 32) * 2) / 1e9);
     G_gen_toks.reserve(G_ctx); // 生成期全部 host 缓冲在这里一次分配好, 运行时无分配
     G_gen_out.reserve(G_ctx);
     G_gq.reserve(G_ctx);
@@ -859,8 +910,31 @@ void glm_init(const char* dir, int gpu) {
     G_scand.resize(VOCAB);
     G_spfx.resize(VOCAB);
     G_sstat = Cu::alloc(528);
-    G_cache = Cu::alloc((uint64_t)N_LAYER * G_ctx * KV_DIM); // Q8_0 量化值 (1B/维)
-    G_cscale = Cu::alloc((uint64_t)N_LAYER * G_ctx * (KV_DIM / 32) * 2); // Q8_0 块 scale (fp16, 18 块/行)
+    if (G_kv_gpu) {
+        G_cache = Cu::alloc((uint64_t)N_LAYER * G_kv_gpu * KV_DIM); // Q8_0 量化值 (1B/维)
+        G_cscale = Cu::alloc((uint64_t)N_LAYER * G_kv_gpu * (KV_DIM / 32) * 2); // Q8_0 块 scale (fp16, 18 块/行)
+    }
+    if (G_kv_cpu) { // host 段平面 (pinned 即物理占用) + staging + 并集 gather 工作区, 全部此处一次分配
+        G_hkvq = (uint8_t*)Cu::alloc_pinned((uint64_t)N_LAYER * G_kv_cpu * KV_DIM);
+        G_hkvs = (uint8_t*)Cu::alloc_pinned((uint64_t)N_LAYER * G_kv_cpu * (KV_DIM / 32) * 2);
+        memset(G_hkvq, 0, (uint64_t)N_LAYER * G_kv_cpu * KV_DIM); // 对齐 GPU 平面的清零初值
+        memset(G_hkvs, 0, (uint64_t)N_LAYER * G_kv_cpu * (KV_DIM / 32) * 2);
+        G_hkvq_d = Cu::devptr(G_hkvq);
+        G_hkvs_d = Cu::devptr(G_hkvs);
+        uint64_t strows = std::min((uint64_t)G_ctx, (uint64_t)PF_T * TOPSEL + TOPSEL); // 并集上限 = min(总容量, 每 query 2048 x T + 恒等前缀)
+        G_stq = Cu::alloc(strows * KV_DIM);
+        G_sts = Cu::alloc(strows * (KV_DIM / 32) * 2);
+        G_pflist = Cu::alloc(strows * 4);
+        int nw = (G_ctx + 31) / 32;
+        G_pfbm = Cu::alloc((uint64_t)nw * 4);
+        G_pfwb = Cu::alloc(((uint64_t)nw + 1) * 4);
+        P_selr = Cu::alloc((uint64_t)PF_T * TOPSEL * 4);
+        G_selid = Cu::alloc(TOPSEL * 4);
+        vector<int> idv(TOPSEL);
+        for (int i = 0; i < TOPSEL; i++) idv[i] = i;
+        Cu::h2d(G_selid, idv.data(), TOPSEL * 4);
+        Cu::sync(); // idv 是栈上临时, h2d 异步需等
+    }
     for (int L = 0; L < N_LAYER; L++) G_idx_own[L] = L < 3 ? L : (L >= 6 && (L - 6) % 4 == 0 ? 3 + (L - 6) / 4 : -1); // indexer 层: 0,1,2,6,10,...,74
     G_idxc = Cu::alloc((uint64_t)N_IDX * G_ctx * IDX_HD);
     G_ikraw = Cu::alloc(IDX_HD * 4);
@@ -1494,7 +1568,7 @@ void glm_cache_init(const char* dir) { // glm_init 之后调用; 模型标识 = 
     char tag[320];
     std::string base = G_dir.substr(G_dir.find_last_of('/') + 1);
     snprintf(tag, sizeof(tag), "glm53-mixed %s attn=%lld kv=q8_0 v1", base.c_str(), (long long)file_size((G_dir + "/cuda/attn_q4k.bin").c_str()));
-    Cache::cache_init(dir, tag, G_cache, G_cscale, G_idxc, (uint64_t)G_ctx, N_LAYER, KV_DIM, N_IDX, IDX_HD);
+    Cache::cache_init(dir, tag, G_cache, G_cscale, G_idxc, (uint64_t)G_ctx, (uint64_t)G_kv_gpu, G_hkvq, G_hkvs, N_LAYER, KV_DIM, N_IDX, IDX_HD);
 }
 
 void glm_cache_stats(int* out) { Cache::cache_stats(out); } // [命中 token, 输入写入 token, 输出写入 token]
@@ -1530,8 +1604,14 @@ void glm_dbg_fp8(const float* in, uint8_t* out, int n) { // GPU f32->e4m3 批量
 
 void glm_dbg_kvrow(int L, int t, uint8_t* out) { // KV cache 一行 Q8_0: [576B 量化值][36B 块 scale fp16]
     Cu::use();
-    Cu::d2h(out, G_cache + ((uint64_t)L * G_ctx + t) * KV_DIM, KV_DIM); // 前 576B 量化值
-    Cu::d2h(out + KV_DIM, G_cscale + ((uint64_t)L * G_ctx + t) * (KV_DIM / 32) * 2, (KV_DIM / 32) * 2); // 后 36B 块 scale
+    if (t >= G_kv_gpu) { // host 段: kernel 零拷贝写入, 读前清掉在飞
+        Cu::sync();
+        memcpy(out, G_hkvq + ((uint64_t)L * G_kv_cpu + t - G_kv_gpu) * KV_DIM, KV_DIM);
+        memcpy(out + KV_DIM, G_hkvs + ((uint64_t)L * G_kv_cpu + t - G_kv_gpu) * (KV_DIM / 32) * 2, (KV_DIM / 32) * 2);
+        return;
+    }
+    Cu::d2h(out, G_cache + ((uint64_t)L * G_kv_gpu + t) * KV_DIM, KV_DIM); // 前 576B 量化值
+    Cu::d2h(out + KV_DIM, G_cscale + ((uint64_t)L * G_kv_gpu + t) * (KV_DIM / 32) * 2, (KV_DIM / 32) * 2); // 后 36B 块 scale
 }
 
 void glm_dbg_idxcache(int slot, int t0, int n, uint8_t* out) { // indexer key cache [n][128] fp8
@@ -1550,8 +1630,15 @@ void glm_dbg_dsa(uint16_t* qh, float* w32, float* scores, int n_scores, int* sel
 
 void glm_bench_pos(int pos) { // 压测: 伪造已有 ctx (KV 填常数, indexer 缓存填伪随机使选择真实散布), 之后 glm_step 耗时即该 ctx 的真实 decode 成本
     Cu::use();
-    Cu::ck(cuMemsetD8Async(G_cache, 0x01, (uint64_t)N_LAYER * G_ctx * KV_DIM, Cu::G_stream), "memset kv");
-    Cu::ck(cuMemsetD16Async(G_cscale, 0x3C00, (uint64_t)N_LAYER * G_ctx * (KV_DIM / 32), Cu::G_stream), "memset kvs"); // scale=1.0
+    if (G_kv_gpu) {
+        Cu::ck(cuMemsetD8Async(G_cache, 0x01, (uint64_t)N_LAYER * G_kv_gpu * KV_DIM, Cu::G_stream), "memset kv");
+        Cu::ck(cuMemsetD16Async(G_cscale, 0x3C00, (uint64_t)N_LAYER * G_kv_gpu * (KV_DIM / 32), Cu::G_stream), "memset kvs"); // scale=1.0
+    }
+    if (G_kv_cpu) { // host 段同样填常数
+        memset(G_hkvq, 0x01, (uint64_t)N_LAYER * G_kv_cpu * KV_DIM);
+        uint16_t* s16 = (uint16_t*)G_hkvs;
+        for (uint64_t i = 0, n = (uint64_t)N_LAYER * G_kv_cpu * (KV_DIM / 32); i < n; i++) s16[i] = 0x3C00;
+    }
     Cu::launch(Cu::func("k_fill_rnd"), 4096, 1, 256, G_idxc, (uint64_t)N_IDX * G_ctx * IDX_HD);
     Cu::sync();
     G_pos = pos;

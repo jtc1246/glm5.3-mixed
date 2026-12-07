@@ -14,6 +14,7 @@
 - NPU: 逐层读 npu_experts/layer_XX.bin (Pollard 原始 packing, 4.98GB/层), 32 线程直接 pack 成 kernel 布局 (gu NI=16 每核独吞一专家, down 每核 3 块 NI=16) 写入 8 芯 pinned staging 再 h2d; 读盘预取/pack/h2d 三段流水 (奇偶双缓冲), pack 约 4.3 CPU 秒/层, 藏进读盘时间; 无离线 packed 文件, 以后 kernel 布局或 GPU/NPU 专家分配再变只改 pack_expert_chip/load_all
 - GPU: attn/shared/dense q4_K 原样常驻; kv_b 的 k 段 (q_latent 用) 加载时解码+转置成 f16 [头][512][192] 行主序 (k=192 列访问不适合原位解码); lm_head fp16 → GPU kernel 转 ggml Q8_0 (与 quantize_row_q8_0_ref 逐字节一致) + 行内重排 272B 组 (16B 对齐 uint4 读); indexer fp8 → f16; embed/gate/norm 原样
 - KV cache: Q8_0 两平面 (量化值 [ctx][576B] + 块 scale [ctx][18 个 fp16]), 每层连续, GLM_CTX 决定容量 (默认 1M, 50.0GB); indexer key cache fp8 [21 槽][ctx][128B]
+- **KV host 分层 (GLM_KV_CPU=1 + GLM_KV_CPU_CTX, 可选)**: KV 两平面按行拆成 GPU 段 (GLM_CTX, 允许 0) + host pinned 段, 注意力前把选中行 gather 进显存 staging, attn 核零改动; 不开启时无任何新 kernel 发射, 路径与之前逐位相同。实现/验证/性能详见 [kv_cpu.md](kv_cpu.md)
 
 ## 3. decode 路径 (逐 token)
 
@@ -64,7 +65,9 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 | 变量 | 作用 |
 |---|---|
 | GLM_MODELS | 权重根目录 (默认 /root/local_llm/models) |
-| GLM_CTX | KV 容量 (默认 1048576) |
+| GLM_CTX | KV 容量 (默认 1048576); 开 GLM_KV_CPU 时变为 GPU 段行数 (允许 0, 该模式下请显式设置) |
+| GLM_KV_CPU=1 | 开启 KV host 分层 (见 §2), 不设置为全 GPU 老路径 |
+| GLM_KV_CPU_CTX | host 段 token 数 (开启时必填, ≥1); 总容量 = GLM_CTX + 此值, 超过 1048576 报错 |
 | GLM_NPU=0 | 回退纯 GPU + 专家盘上流式 (轻量 init, 单元测试用) |
 | GLM_GRAPH=0 | 关 decode CUDA Graph |
 | GLM_PROF=1/2/3 | 相位分解 (decode 与 prefill; >=2 时 prefill 强制串行以便逐相位同步计时) |
