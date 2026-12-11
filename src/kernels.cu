@@ -1259,72 +1259,76 @@ __global__ void __launch_bounds__(128) k_gemv_f32w_pf(const float* W, int k, int
     if (lane == 0) Y[(uint64_t)t * n + row] = acc;
 }
 
-__global__ void __launch_bounds__(128) k_quant8_pf(const __half* X, int8_t* Q8, float* SX, int k) { // grid (k/128, T)
-    int t = blockIdx.y, g = blockIdx.x, tid = threadIdx.x;
-    const __half* x = X + (uint64_t)t * k;
-    __shared__ float red[4];
-    float v = __half2float(x[g * 128 + tid]);
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    if ((tid & 31) == 0) red[tid >> 5] = a;
-    __syncthreads();
-    float amax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
-    amax = fmaxf(amax, 1e-30f);
-    if (tid == 0) SX[(uint64_t)t * (k / 128) + g] = amax / 127.0f;
-    Q8[(uint64_t)t * k + g * 128 + tid] = (int8_t)__float2int_rn(v * (127.0f / amax));
-}
-
-// 驻留专家批量包装 (z = token, 表/缓冲按 token 偏移)
-__global__ void __launch_bounds__(128) k_res_gu_pf(const uint8_t* res, const uint8_t* TAB, const int8_t* Q8, const float* SX, int k, float* G8, float* U8) {
-    int t = blockIdx.z;
-    const uint8_t* tab = TAB + (uint64_t)t * 128;
-    int cnt = *(const int*)tab;
-    if (!cnt) return;
-    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-    const long long* off = (const long long*)(tab + 8);
-    const int8_t* qx = Q8 + (uint64_t)t * k;
-    const float* sx = SX + (uint64_t)t * (k / 128);
-    for (int i = 0; i < cnt; i++) {
-        const uint8_t* ep = res + off[i];
-        float g = w4a8_row_dot((const uint32_t*)ep, (const uint16_t*)(ep + 3 * EXP_P), qx, sx, k, row);
-        float u = w4a8_row_dot((const uint32_t*)(ep + EXP_P), (const uint16_t*)(ep + 3 * EXP_P + EXP_S), qx, sx, k, row);
-        if ((threadIdx.x & 31) == 0) { G8[((uint64_t)t * 8 + i) * 2048 + row] = g; U8[((uint64_t)t * 8 + i) * 2048 + row] = u; }
-    }
-}
-
-__global__ void __launch_bounds__(128) k_res_siluq_pf(const uint8_t* TAB, const float* G8, const float* U8, int8_t* H8, float* HS) { // grid (16, 8, T)
-    int t = blockIdx.z, i = blockIdx.y;
-    const uint8_t* tab = TAB + (uint64_t)t * 128;
-    if (i >= *(const int*)tab) return;
-    int g = blockIdx.x, tid = threadIdx.x;
-    __shared__ float red[4];
-    uint64_t base = ((uint64_t)t * 8 + i) * 2048;
-    float gv = G8[base + g * 128 + tid];
-    float v = __half2float(__float2half(gv / (1.0f + expf(-gv)) * U8[base + g * 128 + tid]));
-    float a = fabsf(v);
-    for (int o = 16; o > 0; o >>= 1) a = fmaxf(a, __shfl_xor_sync(0xffffffffu, a, o));
-    if ((tid & 31) == 0) red[tid >> 5] = a;
-    __syncthreads();
-    float amax = fmaxf(fmaxf(red[0], red[1]), fmaxf(red[2], red[3]));
-    amax = fmaxf(amax, 1e-30f);
-    if (tid == 0) HS[((uint64_t)t * 8 + i) * 16 + g] = amax / 127.0f;
-    H8[base + g * 128 + tid] = (int8_t)__float2int_rn(v * (127.0f / amax));
-}
-
-__global__ void __launch_bounds__(128) k_res_down_pf(const uint8_t* res, const uint8_t* TAB, const int8_t* H8, const float* HS, float* Y) { // grid (6144/4, 1, T), Y[t] +=
-    int t = blockIdx.z;
-    const uint8_t* tab = TAB + (uint64_t)t * 128;
-    int cnt = *(const int*)tab;
-    if (!cnt) return;
-    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
-    const long long* off = (const long long*)(tab + 8);
-    const float* w = (const float*)(tab + 72);
+// w4 x f16 行内积 (prefill fp16 路径): Σ_g fp16c(s_w[g]) * Σ_i (nib-8)*x; 结构同 w4a8_row_dot, 半 warp 一组, 返回值 lane0 有效
+// nib-8 用 0x6400 位拼接精确得 half (half(1024+n) - 1032 = n-8), 组内 half2 FMA 部分和 (8 值/lane), 每组折 f32
+__device__ __forceinline__ float w4f16_row_dot(const uint32_t* P, const uint16_t* S, const __half* xh, int k, int row) {
+    int lane = threadIdx.x & 31, half_id = lane >> 4, hl = lane & 15;
+    const uint32_t* p = P + (uint64_t)row * (k / 8);
+    const uint16_t* s = S + (uint64_t)row * (k / 128);
+    const __half2 c1032 = __floats2half2_rn(1032.0f, 1032.0f);
     float acc = 0;
-    for (int i = 0; i < cnt; i++) {
-        const uint8_t* ep = res + off[i];
-        acc += w[i] * w4a8_row_dot((const uint32_t*)(ep + 2 * EXP_P), (const uint16_t*)(ep + 3 * EXP_P + 2 * EXP_S), H8 + ((uint64_t)t * 8 + i) * 2048, HS + ((uint64_t)t * 8 + i) * 16, 2048, row);
+    for (int g = half_id; g < k / 128; g += 2) { // 半 warp 一组: 16 lane x 1 u32 (8 值)
+        uint32_t w = p[g * 16 + hl];
+        const uint32_t* xp = (const uint32_t*)(xh + g * 128 + hl * 8); // 4 个 half2
+        __half2 ps = __floats2half2_rn(0.0f, 0.0f);
+#pragma unroll
+        for (int i = 0; i < 4; i++) { // nibble 2i/2i+1 对应 x[.. + 2i/2i+1]
+            uint32_t h2 = 0x64006400u | ((w >> (8 * i)) & 0xFu) | (((w >> (8 * i + 4)) & 0xFu) << 16);
+            ps = __hfma2(__hsub2(*(const __half2*)&h2, c1032), *(const __half2*)&xp[i], ps);
+        }
+        float part = __low2float(ps) + __high2float(ps);
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) part += __shfl_down_sync(0xffffffffu, part, o, 16);
+        if (hl == 0) acc += part * fp16c(s[g]);
     }
-    if ((threadIdx.x & 31) == 0) Y[(uint64_t)t * 6144 + row] += acc;
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+    return acc;
+}
+
+// 驻留专家 prefill (expert-major, fp16 激活): host 按专家分组命中 token (rmeta [12]{cnt,off} + rtix/rwt),
+// 每 block 固定 4 行 x 一个专家, 循环该专家全部命中 — 权重每专家只过一遍 DRAM (token-major 旧版每命中重读, 带宽爆炸)
+__global__ void __launch_bounds__(128) k_res_gu_pf(const uint8_t* resl, const int* rmeta, const int* rtix, const __half* XH, int k, float* G8, float* U8) {
+    int e = blockIdx.y, cnt = rmeta[e * 2], off = rmeta[e * 2 + 1];
+    if (!cnt) return;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const uint8_t* ep = resl + (uint64_t)e * (3 * EXP_P + 3 * EXP_S);
+    for (int j = 0; j < cnt; j++) {
+        const __half* xh = XH + (uint64_t)rtix[off + j] * k;
+        float g = w4f16_row_dot((const uint32_t*)ep, (const uint16_t*)(ep + 3 * EXP_P), xh, k, row);
+        float u = w4f16_row_dot((const uint32_t*)(ep + EXP_P), (const uint16_t*)(ep + 3 * EXP_P + EXP_S), xh, k, row);
+        if ((threadIdx.x & 31) == 0) { G8[(uint64_t)(off + j) * 2048 + row] = g; U8[(uint64_t)(off + j) * 2048 + row] = u; }
+    }
+}
+
+__global__ void __launch_bounds__(128) k_res_silu_pf(const float* G8, const float* U8, const float* rwt, __half* H16) { // grid (16, 总命中数); 路由权折进 h (与 NPU 同语义)
+    int sg = blockIdx.y;
+    uint64_t b = (uint64_t)sg * 2048 + blockIdx.x * 128 + threadIdx.x;
+    float gv = G8[b];
+    float v = gv / (1.0f + expf(-gv)) * U8[b] * rwt[sg];
+    H16[b] = __float2half(fminf(fmaxf(v, -65504.0f), 65504.0f)); // clamp 防 f16 溢出成 inf
+}
+
+__global__ void __launch_bounds__(128) k_res_down_pf(const uint8_t* resl, const int* rmeta, const __half* H16, float* YP) { // 写 per-命中 partial [slot][6144]
+    int e = blockIdx.y, cnt = rmeta[e * 2], off = rmeta[e * 2 + 1];
+    if (!cnt) return;
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    const uint8_t* ep = resl + (uint64_t)e * (3 * EXP_P + 3 * EXP_S);
+    for (int j = 0; j < cnt; j++) {
+        float acc = w4f16_row_dot((const uint32_t*)(ep + 2 * EXP_P), (const uint16_t*)(ep + 3 * EXP_P + 2 * EXP_S), H16 + (uint64_t)(off + j) * 2048, 2048, row);
+        if ((threadIdx.x & 31) == 0) YP[(uint64_t)(off + j) * 6144 + row] = acc;
+    }
+}
+
+__global__ void __launch_bounds__(128) k_res_add_pf(const uint8_t* TAB, const float* YP, float* Y) { // grid (48, T): 按 token 固定序合并 (确定性, 不用原子)
+    int t = blockIdx.y;
+    const uint8_t* tab = TAB + (uint64_t)t * 128;
+    int cnt = *(const int*)tab;
+    if (!cnt) return;
+    const long long* sg = (const long long*)(tab + 8); // prefill 路径: off 槽存全局命中序号
+    int col = blockIdx.x * 128 + threadIdx.x;
+    float v = 0;
+    for (int i = 0; i < cnt; i++) v += YP[(uint64_t)sg[i] * 6144 + col];
+    Y[(uint64_t)t * 6144 + col] += v;
 }
 
 // ---- DSA indexer (top-2048 稀疏选择) ----

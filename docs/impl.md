@@ -5,7 +5,7 @@
 ## 1. 总览
 
 - 单一 `libglm.so` (src/compile.sh 一键编译): glm.cpp (host 主体) 静态链接 Ascend C kernel 库, CUDA kernel 以 fatbin 嵌入由 driver API 加载; python 侧 ctypes 直调, 无任何推理框架依赖
-- 设备分工: GPU = 注意力全链 (MLA + DSA) + KV/indexer 缓存 + 共享专家/dense + 每层 12 个驻留路由专家 + lm_head; 8x NPU = 其余 244 个路由专家 W4A8 纯 TP (每芯 gate/up 256 行 + down 256 列切片)
+- 设备分工: GPU = 注意力全链 (MLA + DSA) + KV/indexer 缓存 + 共享专家/dense + 每层 12 个驻留路由专家 + lm_head; 8x NPU = 其余 244 个路由专家纯 TP (每芯 gate/up 256 行 + down 256 列切片); 专家计算 decode 为 W4A8, prefill 为 fp16 激活 (2026-12-11 起, W4 权重片上反量化 fp16 mmad, 消 per-128 组 epilogue 的 V 墙)
 - 线程模型: main (调度/路由/归约) + 每芯 2 个常驻自旋 worker (`worker_main` 服务 decode, `pf_worker` 服务 prefill), 发布/完成全部走原子计数, 热路径零锁
 - host↔NPU 同步原语: doorbell — 发布 = 4B h2d 写旗, 完成 = kernel 末尾标量写 GM 槽 (dcci 回写, 每 block 一个 64B 隔离 cacheline), host 512B d2h 轮询; 全程同步 aclrtMemcpy (310P 的 async 拷贝走慢路径, 禁用)
 
@@ -42,22 +42,22 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 - **批量 per-head 小 gemm** (`k_gemm_f16w_bh`/`k_gemm_q4k_bh`, blockIdx.z=头, W/x 按头跨步, y 按头偏移直写交错布局): q_latent = k_qpack_pf 重排 q nope 成 [h][T][192] f16 (rope 段透传) + 64 头批量 f16 mma 直写 QC (0.2ms); uv = 64 头批量 q4_K mma 直写 ATT half (0.15ms)
 - **注意力核 `k_attn_pf_mma`** (FA2 风格, GLM_ATTN_MMA=0 回退标量旧版): 每 block 1 query x 16 头, 16-key tile; K 的 Q8_0 行反量化成 f16 smem **一次**同时供 QK 和 PV; S = q(f16) x K^T 按 k 维 4 warp 分摊 + smem 归约; 每头在线 softmax (运行 max/sum, warp0); P f16 过 smem 作 PV 的 A 操作数, V 用 ldmatrix.trans 从同一 K tile 取, O 重标融进 PV 循环; smem 42KB (静态 48KB 约束下 HG=16/KB=16); 5.9ms/层 @T=1024
 - **indexer 打分 `k_idx_score_pf`** (与 decode 共用 mma body): K fp8→f16 smem (64 key/迭代 grid-stride) + m16n8k16 f32 累加, epilogue relu(x128^-0.5)·w 32 头归约 (quad shfl); prefill 每 block 2 个 query 共享 K 反量化 (64 列), 16-query 子批; radix topk 批量版 (blockIdx.z=query, 分数/直方图/状态按 query 分段)
-- gate gemv + qx8 量化 (GPU/NPU 喂同一份 i8 池) → 同步 d2h (gate/xu8/xaux) → CPU 多线程路由 top8 + meta 构建 (etab [244][2]{m,tok_off} + tix/wrt 按专家分组 + hoff hp 池偏移表, 补齐 248 个 i32 凑 32B) → GPU 共享/驻留专家入队 + fout 先行加回残差
+- gate gemv → 同步 d2h (gate + P_xh2 原样 f16 下发 NPU, 无量化) → CPU 多线程路由 top8 + meta 构建 (etab [244][2]{m,tok_off} + tix/wrt 按专家分组 + hoff hp 池偏移表, 补齐 248 个 i32 凑 32B; 另建驻留专家 expert-major 分组 rmeta/rtix/rwt) → GPU 共享专家 + 驻留专家四连 (expert-major: gu/down 每 block 4 行 x 一专家循环其全部命中 token, 权重每专家只过一遍 DRAM; silu 折路由权出 h f16; down 出 per-命中 partial, 最后按 token 固定序合并进 fout, 无原子保确定性) + fout 先行加回残差
 
 ### 4.3 NPU 批 (每层, 8 芯各自全量 slot 的 TP 切片)
 
-两阶段 kernel 同流串行 (交接即同步), i8xi8 W4A8 无修正项 (x 直传 i8 原值, 权重 nibble 片上 b^0x8888 转有符号, 两平面均 q*16, scale 统一 s/16, C=16Σqw; m200 无 vxor/vshl, 用 Or/And/Sub 与 Muls x16 组合):
+两阶段 kernel 同流串行 (交接即同步), fp16 激活 (2026-12-11 起): W4 权重片上反量化成 q*s' 的 fp16 (照搬 qwen k_gemm_w8p: 包字节按 u16 lane And 拆 4 平面 0x000F/0x0F00/0x00F0/0x7000+0x8000 → Cast i16→half → 幂次 Muls 还原 nat → -8 → 每 fractal 乘 s', 全程精确到一次 RNE 舍入), mmad fp16 全 k 在 L0C 累加 — **per-128 组的 drain+缩放 epilogue (原 V 速率墙主项) 整体消失**:
 
-- `k_pf_gu` (expert-parallel, slot%8==core): 行聚集 (u8 池+aux) → zZ 打包 (And rep 跨 16 行) → gu mmad → silu x 路由权 → qx8 → hp8+aux 写 8MB GM 交接池 (host 预算 hoff 偏移, 64-token 分片)
-- `k_pf_down` (row-parallel, 每核 768 列条带 x 全部 slot): down mmad → 本核列条带原子加进 y (f32, 列不相交故逐位确定) → 末尾条带 f32→f16 (clamp ±65504) 写 d_pfy16 回传缓冲
-- 共用 `pf_gemm8` 的 epilogue 为 t4-major 形状 (MulAddDst 的 src1RepStride 非零会 aicore exception, Mul 可以): 每 fractal tile 4 Mul(x sx) + 4 Mul(x s) + 1 大 rep Add, sxb 行广播每 g 一次建全 M1, /16 并入 sx (2 的幂, 逐位不变); 单芯 244 专家 gu ~12.3 + down ~10.7ms
-- **发布/收取** (npu.h): per-gen 参数槽 (gen&1) + 单调累计完成计数; `pf_publish` 不等, worker 收到立即 memcpy→h2d→排队 kernel (d_pfx/xa/meta/y16 按批奇偶双份, stream 串行化 kernel 执行, 上传与在飞 kernel 重叠), 空闲时轮询收最老批 y (f16 12.5MB/芯); `pf_join_upto(k)` 等前 k 批
-- host 归约: 8 芯 f16 partial 用 F16C 展宽 AVX 求和 → h2d → add 回残差; 与新批 NPU kernel 并行 (worker 的 y 回读在 kernel ~20ms 之后, 2.8ms 归约远在其前)
+- `k_pf_gu` (expert-parallel, slot%8==core): 行聚集 (f16 池, k 两半) → zZ 打包 (And rep 跨 12 kc, [kc][M1][8ki][16m][16k]) → gu fp16 mmad (全 k L0C 累加, 块尾一次 drain) → silu x 路由权 (f32) → clamp ±65504 → Cast f16 → 打包写 16MB GM 交接池 (host 预算 hoff 偏移, 64-token 分片, 每分片 M1*8192B)
+- `k_pf_down` (row-parallel, 每核 768 列条带 x 全部 slot): hp f16 直入 mmad → drain 后本核列条带原子加进 y (f32, 列不相交故逐位确定) → 末尾条带 f32→f16 (clamp ±65504) 写 d_pfy16 回传缓冲
+- 共用 `pf_gemm16`; 单芯 244 专家 gu ~9.1 + down ~9.2ms (i8 版 12.3 + 10.7; 8 专家固定地板 20.8 → 12.4)
+- **发布/收取** (npu.h): per-gen 参数槽 (gen&1) + 单调累计完成计数; `pf_publish` 不等, worker 收到立即上传→排队 kernel (x 12.5MB 只由芯 0 worker memcpy 进共享 ACL pinned `G_pfx_pin[gen&1]` 一次, 其余芯裸自旋等标志后直接 h2d — ACL pinned 对全部设备有效, 实测跨设备 h2d 全速; d_pfx/meta/y16 按批奇偶双份, 上传与在飞 kernel 重叠), 空闲时轮询收最老批 y (f16 12.5MB/芯); `pf_join_upto(k)` 等前 k 批
+- host 归约: 8 芯 f16 partial 用 F16C 展宽 AVX 求和 → h2d → add 回残差; 与新批 NPU kernel 并行 (worker 的 y 回读在 kernel 之后, 归约远在其前)
 
 ## 5. 数值与一致性保障
 
 - 逐位级: 流水 vs 串行 (tests/dbg_pipe.py, logits + 全层采样位 KV 行); chunk 256 vs 1024; graph vs 非 graph (decode); attn mma 的 pos-0 链 (单 key 时 P=1、O=V, fragment 映射错必炸); qx8 CPU vs 片上; lm_head Q8_0 vs gguf-py 官方解码
-- 参考级: test_layer 逐层 vs numpy (阈 1e-2, Q8_0 行舍入对 ULP 敏感); indexer 打分 vs numpy f32 (3e-7, tests/test_idx_mma.py); DSA topk vs numpy 逐元素; NPU prefill kernel vs 参考 dump (tests/probe_pf_scaling.py PF_DUMP)
+- 参考级: test_layer 逐层 vs numpy (阈 1e-2, Q8_0 行舍入对 ULP 敏感); indexer 打分 vs numpy f32 (3e-7, tests/test_idx_mma.py); DSA topk vs numpy 逐元素; NPU prefill fp16 kernel vs numpy 参考 (tests/test_pf_f16.py, 权重按 repack 语义精确反量化, 相对 RMS 2.4e-5 + 两次运行逐位一致; probe_pf_scaling.py PF_DUMP/PF_REF 做竞态压测)
 - 端到端: test_prefill (批量 vs 逐 token: top1/KL/24 步贪心/KV 行对比), test_needle (大海捞针 + 速度), cmp_run (改动前后逐步 logits)
 
 ## 6. 环境变量
@@ -77,13 +77,13 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 | GLM_PF_TIME=1 | 单芯 dbg 路径分段计时 gu/down |
 | GLM_TEST_ROWCMP=1 | test_layer 输出逐行字节对比 |
 
-## 7. 当前性能 (2026-12-02 实测)
+## 7. 当前性能 (2026-12-11 实测, prefill fp16 后)
 
-decode (glm_bench_pos, ms/token): 1k 30.6 / 4k 31.5 / 32k 31.8 / 131k 32.2 / 262k 32.3 / 524k 33.1 / **1M 34.3 (29.1 tok/s)**; ctx 曲线 1k→1M 仅 +4ms (打分 mma 后)。
+decode (glm_bench_pos, ms/token): 1k 30.6 / 4k 31.5 / 32k 31.8 / 131k 32.2 / 262k 32.3 / 524k 33.1 / **1M 34.3 (29.1 tok/s)**; ctx 曲线 1k→1M 仅 +4ms (打分 mma 后); prefill fp16 改造不动 decode (test_layer 回归过)。
 
-prefill: **20k 整段 504 tok/s** (needle 实测); 按深度 (bench_pf_ctx, 一对 2048): 浅 478 / 131k 428 / 262k 403 / 524k 353 / **1M 280 tok/s** (整段 1M 约 49 分钟)。
+prefill: **20k 整段 596 tok/s** (needle 实测, i8 版 548); 按深度 (bench_pf_ctx, 一对 2048): 浅 496 / 131k 459 / 262k 428 / 524k 372 / **1M 291 tok/s** (i8 版 478/428/403/353/280)。
 
-每 MoE 层分解 (20k, 流水态): NPU 批 ~25ms (kernel 21-25 + 上传/回读已重叠) 为瓶颈, GPU front ~11ms (投影 1.6 + indexer+topk 1.2 + attn 5.9 + o 1.3 + gate/quant) 藏于其下, 可见等待 ~4ms + 归约 ~2ms。深 ctx 增量 = indexer 打分线性项 (GPU) + radix 扫描 + attn gather 的 DRAM 命中变差。
+每 MoE 层分解 (20k, 流水态): NPU 批 ~19.4ms (kernel 18.3 + 上传/回读已重叠) 为瓶颈, GPU front ~12ms (投影 1.6 + indexer 0.9 + attn 5.5 + o 1.4 + gate + 驻留四连 ~1.3) 藏于其下, 可见等待 ~7ms + 归约 ~1.8ms。深 ctx 增量 = indexer 打分线性项 (GPU) + radix 扫描 + attn gather 的 DRAM 命中变差。
 
 ## 8. 调试导出 (ctypes)
 

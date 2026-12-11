@@ -9,8 +9,7 @@ lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
 lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
 T, D, NSLOT = 1024, 6144, 244
 rng = np.random.default_rng(7)
-x = rng.integers(-127, 128, (T, D), dtype=np.int8)
-aux = np.full((T, 48), 0.01, dtype=np.float32)
+x = (rng.standard_normal((T, D)) * 0.5).astype(np.float16)
 wrt = np.full(T * 8 + 8, 0.1, dtype=np.float32)
 y = np.zeros((T, D), dtype=np.float32)
 
@@ -22,7 +21,7 @@ def run(ne, repeat=3, abl=0):
     etab[:ne, 0], etab[:ne, 1] = counts, offsets[:-1]
     tix = np.zeros(T * 8 + 8, dtype=np.int32)
     tix[:T * 8] = np.arange(T * 8) % T  # 每 token 恰好 8 个分配 (与真实路由约束一致, rout 反查表要求 <=8)
-    args = (0, abl << 8, T, x.ctypes.data_as(ctypes.c_void_p), aux.ctypes.data_as(ctypes.c_void_p),  # moe 高位 = 相位 ablation 掩码 (kernel 内解码)
+    args = (0, abl << 8, T, x.ctypes.data_as(ctypes.c_void_p),  # moe 高位 = 相位 ablation 掩码 (kernel 内解码)
             etab.ctypes.data_as(ctypes.c_void_p), tix.ctypes.data_as(ctypes.c_void_p),
             wrt.ctypes.data_as(ctypes.c_void_p), y.ctypes.data_as(ctypes.c_void_p))
     for i in range(repeat):

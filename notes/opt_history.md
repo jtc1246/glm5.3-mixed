@@ -31,8 +31,10 @@
 | v18 (跨 chunk 流水) | 383 | GPU front 藏进 NPU 窗口 |
 | v19 (y f16 回传 + 上传重叠) | 435 | NPU 批 33→~25ms |
 | **v20 (attn FA2 mma)** | **504** | attn 核 12.3→5.9ms |
+| (12-07 NPU kernel 第一轮) | 548 | epilogue 批量化/写出行连续 |
+| **v21 (prefill 全 fp16)** | **596** | 消 per-128 组 epilogue V 墙 |
 
-深 ctx prefill (一对 2048, bench_pf_ctx): v17 串行单 chunk 浅 ~290 / 1M 169 → v18 流水 370 / 236 → v20 478 / 280 tok/s。
+深 ctx prefill (一对 2048, bench_pf_ctx): v17 串行单 chunk 浅 ~290 / 1M 169 → v18 流水 370 / 236 → v20 478 / 280 → v21 496 / 291 tok/s。
 
 ## 2. 版本时间线
 
@@ -56,6 +58,7 @@
 - **v18** (12-01): **跨 chunk 错层流水** (用户方案, 替代原切半设想): NPU 保持整 chunk 批, 两 chunk 错一层交错, front 藏进 NPU 窗口; 流水 vs 串行逐位一致; 243→383
 - **v19** (12-01): y 回传 f16 (回读 25→12.5MB, 原子加必须 f32 故末尾转换 pass) + 上传/排队与在飞 kernel 重叠 (per-gen 参数槽 + 设备缓冲奇偶双份); 383→435
 - **v20** (12-01): prefill attn 核 FA2 风格 mma (k_attn_pf_mma): K 反量化一次供 QK/PV (旧核重复 16 次), S 按 k 维 4 warp 分摊, P f16 过 smem; 12.3→5.9ms; 435→504
+- **v21** (12-11, 用户决定 prefill 破例退出 W4A8): **prefill 专家计算全 fp16** (NPU + CUDA 驻留, decode 仍 W4A8 不动)。动机 = V 速率墙的主项 (per-128 组 epilogue, KS×M×N×4 遍 V) 只在 "i8 激活 × 分组 scale × 大 M" 组合下存在, fp16 把 scale 折进权重、全 k 在 L0C 累加, 该项整体消失。NPU `pf_gemm16` 照搬 qwen k_gemm_w8p 反量化 (同一 pack_w8 布局: u16 lane And 拆 4 平面 + Cast i16→half + 幂次 Muls, 精确到 q*s' 一次 RNE); x 池 = GPU P_xh2 原样 f16 (qx8/aux 全删), hp 交接池 f16 (8→16MB), 上传 12.5MB 改共享 ACL pinned (芯 0 worker 单份 memcpy + 8 芯直接 h2d; 实测 ACL pinned 跨设备全速, tests/npu_pin_xdev)。CUDA 驻留专家 prefill 重构 expert-major 四连 (旧 token-major 每命中重读整份专家权重 ≈7.3GB/层, NPU 窗口缩短后暴露 ~5ms; 新版权重每专家一遍 ≈227MB, down 出 per-命中 partial 按 token 固定序合并保确定性; w4f16_row_dot 用 0x6400 位拼接 + half2 FMA)。单芯 kernel 244 专家 21.3→18.3ms (固定地板 20.8→12.4); 20k needle 548→**596**, 深 ctx 全线 +4-7%。数值: tests/test_pf_f16 numpy 参考相对 RMS 2.4e-5 + 逐位确定; 流水 vs 串行、chunk 256 vs 1024 仍逐位一致; 批量 vs 逐 token 短 KL 4.3e-4 / 长 1.7e-2 (与 i8 版同量级), test_layer 回归过 (decode 零改动)
 
 ## 3. 否决与证伪记录 (省得再走一遍)
 

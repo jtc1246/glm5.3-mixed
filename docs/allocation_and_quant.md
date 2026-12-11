@@ -25,7 +25,7 @@
 
 ## 3. 量化方案
 
-总原则: NPU 侧沿用已在 Qwen3.8-27B 上端到端验证的 **W4A8** (int4 g128 对称 x int8 激活, i8xi8 mmad, kernel 误差 2e-7 级, A8 增量 KL 2e-3 过线); GPU 侧同一 int4 g128 格式自写 dequant kernel, 避免两套量化; GPU 其余权重走 **llama.cpp 系格式 + fp16 计算** (2026-11-29 用户定)。
+总原则: NPU 侧沿用已在 Qwen3.8-27B 上端到端验证的 **W4A8** (int4 g128 对称 x int8 激活, i8xi8 mmad, kernel 误差 2e-7 级, A8 增量 KL 2e-3 过线); GPU 侧同一 int4 g128 格式自写 dequant kernel, 避免两套量化; GPU 其余权重走 **llama.cpp 系格式 + fp16 计算** (2026-11-29 用户定)。例外 (2026-12-11 用户定): **prefill 的专家计算改 fp16 激活** (W4 权重不变, 片上反量化 fp16 mmad; decode 仍 W4A8) — 消 310P 上 per-128 组 epilogue 的 V 速率墙, 详见 impl.md §4.3 与 notes/opt_history.md v21。
 
 | 类别 | 格式 | 理由 |
 |---|---|---|
