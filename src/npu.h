@@ -1,7 +1,7 @@
 #ifndef GLM_NPU_H
 #define GLM_NPU_H
 
-// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_gemm_w8gu2(带铃, 每核独吞一专家) -> k_silu_qx8(融合) -> k_gemm_w8sp -> done
+// GLM-5.3 NPU 侧 (8x 310P3): 路由专家 FFN. 每芯每层链: k_gemm_w8gu2(带铃, 每核独吞一专家, 尾部融合 silu+qx8) -> k_gemm_w8sp -> done
 // x 的 qx8 量化在 CPU (照搬 qwen host_norm_push 思路), 上传即 [xrep|xaux]; 片上不跑任何 x 侧向量 kernel
 // (2026-11-30 实测否决整层融合: GM 屏障 x3 比 kernel 边界更贵, 融合链 175µs vs 分链 158µs; 预入队+FAST_LAUNCH 边界仅 ~5-7µs)
 // 权重加载时直接从 npu_experts/layer_XX.bin (Pollard 原始 packing) repack 成 kernel 布局, 无离线 packed 文件; 专家地址动态 -> kernel 从 GM 表取偏移 (host 敲铃前写好)
@@ -21,8 +21,10 @@
 #include <thread>
 #include <unistd.h>
 #include <vector>
+#include "bar.h"
 #include "repack.h"
 #include "aclrtlaunch_k_db_gate.h"
+#include "aclrtlaunch_k_tagfill.h"
 #include "aclrtlaunch_k_qx8.h"
 #include "aclrtlaunch_k_qx8g.h"
 #include "aclrtlaunch_k_gemm_w8g.h"
@@ -30,7 +32,6 @@
 #include "aclrtlaunch_k_gemm_w8gu2.h"
 #include "aclrtlaunch_k_gemm_w8sp.h"
 #include "aclrtlaunch_k_silu_w.h"
-#include "aclrtlaunch_k_silu_qx8.h"
 #include "aclrtlaunch_k_pf_gu.h"
 #include "aclrtlaunch_k_pf_down.h"
 
@@ -174,6 +175,8 @@ struct Chip {
     uint8_t* pin = nullptr; // UP_TOTAL 上传 staging (pinned)
     float* y_pin = nullptr; // [D_] partial 回收 (pinned)
     int32_t* f_pin = nullptr; // doorbell 轮询读缓冲 (pinned, 512B)
+    volatile int32_t* barf = nullptr; // d_flag 的 BAR MMIO 直访指针 (探测命中时非空, 敲铃/轮询免 memcpy)
+    int32_t hole = N_MOE * 244; // 权重 blob 的洞槽 (全局专家序号): BAR 可见页所在专家槽空出放标志页, 其后专家整体后移一槽; 默认在末尾 = 恒等
     int32_t seq = 0; // 门铃/完成序号 (单调)
 };
 Chip G_chips[NCHIP];
@@ -270,7 +273,15 @@ void load_all(const char* dir) {
                 Chip& ch = G_chips[c];
                 uint64_t off = (uint64_t)k0 * EXP_BYTES, len = (uint64_t)CHUNK * EXP_BYTES;
                 ck(aclrtSetCurrentContext(ch.ctx), "load ctx");
-                ck(aclrtMemcpy((char*)ch.d_w + (uint64_t)m * LAYER_BYTES + off, len, ch.wpin[m & 1] + off, len, ACL_MEMCPY_HOST_TO_DEVICE), "h2d layer");
+                uint64_t lo = (uint64_t)m * LAYER_BYTES + off, hb = (uint64_t)ch.hole * EXP_BYTES; // 逻辑偏移 -> 物理 (跨洞拆两段)
+                const uint8_t* src = ch.wpin[m & 1] + off;
+                while (len) {
+                    uint64_t seg = lo < hb && lo + len > hb ? hb - lo : len;
+                    ck(aclrtMemcpy((char*)ch.d_w + lo + (lo >= hb ? EXP_BYTES : 0), seg, src, seg, ACL_MEMCPY_HOST_TO_DEVICE), "h2d layer");
+                    lo += seg;
+                    src += seg;
+                    len -= seg;
+                }
             });
         }
         pk_done.store(m, std::memory_order_release);
@@ -301,7 +312,7 @@ void init(const char* dir) {
         ck(aclrtSetDevice(c), "SetDevice");
         ck(aclrtCreateContext(&ch.ctx, c), "CreateContext");
         ck(aclrtCreateStreamWithConfig(&ch.st, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC), "CreateStream");
-        ck(aclrtMalloc(&ch.d_w, LAYER_BYTES * N_MOE, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc blob");
+        ck(aclrtMalloc(&ch.d_w, LAYER_BYTES * N_MOE + EXP_BYTES, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc blob"); // 多一个专家槽 = BAR 标志页的洞
         auto al = [&](void** p, size_t n) {
             aclError r = aclrtMalloc(p, n, ACL_MEM_MALLOC_NORMAL_ONLY); // 小缓冲用普通页, 不与 47GB 权重 blob 抢大页池 (碎片化致 201MB 分配失败)
             if (r != ACL_SUCCESS) {
@@ -318,7 +329,7 @@ void init(const char* dir) {
         al(&ch.d_hrep, 4 * FFE_);
         al(&ch.d_haux, (uint64_t)(FFE_ / 128) * 8 * 3 * 4);
         al(&ch.d_y, D_ * 4);
-        al(&ch.d_flag, 4096);
+        al(&ch.d_flag, 4096); // BAR 探测命中时 d_flag 会换成 blob 洞里的可见页, 此块留作回退
         for (int b = 0; b < 2; b++) {
             al(&ch.d_pfx[b], (uint64_t)PF_T * D_ * 2); // f16 池
             al(&ch.d_pfmeta[b], PF_META_B);
@@ -338,16 +349,39 @@ void init(const char* dir) {
     for (auto& t : ths) t.join();
     ck(aclrtSetCurrentContext(G_chips[0].ctx), "pin ctx");
     for (int b = 0; b < 2; b++) ck(aclrtMallocHost((void**)&G_pfx_pin[b], (uint64_t)PF_T * D_ * 2), "MallocHost pfx");
+    if (!getenv("GLM_NPU_NOBAR") && Bar::open_map()) { // doorbell 标志页探测: 片上 kernel 给 blob 打标签 (权重未载, 覆盖无妨), 扫窗口找可见页
+        int32_t seeds[NCHIP];
+        for (int c = 0; c < NCHIP; c++) {
+            Chip& ch = G_chips[c];
+            seeds[c] = (int32_t)(std::chrono::steady_clock::now().time_since_epoch().count() ^ (getpid() << 8) ^ (c << 28));
+            chip_bind(c);
+            ck(ACLRT_LAUNCH_KERNEL(k_tagfill)(8, ch.st, ch.d_w, (int32_t)((LAYER_BYTES * N_MOE + EXP_BYTES) / 4096), seeds[c]), "tagfill");
+        }
+        for (int c = 0; c < NCHIP; c++) { chip_bind(c); ck(aclrtSynchronizeStream(G_chips[c].st), "tagfill sync"); }
+        uint64_t offs[NCHIP];
+        volatile int32_t* bars[NCHIP];
+        aclrtContext ctxs[NCHIP];
+        void* blobs[NCHIP];
+        for (int c = 0; c < NCHIP; c++) { ctxs[c] = G_chips[c].ctx; blobs[c] = G_chips[c].d_w; }
+        Bar::probe_blob(NCHIP, ctxs, blobs, LAYER_BYTES * N_MOE + EXP_BYTES, seeds, offs, bars);
+        for (int c = 0; c < NCHIP; c++) {
+            if (!bars[c]) continue;
+            Chip& ch = G_chips[c];
+            ch.hole = (int32_t)(offs[c] / EXP_BYTES); // 可见页所在专家槽空出当洞, 其后专家后移一槽
+            ch.d_flag = (char*)ch.d_w + offs[c];
+            ch.barf = bars[c];
+            ck(aclrtMemset(ch.d_flag, 4096, 0, 4096), "flag 清零");
+        }
+    }
     load_all(dir);
     G_npu_on = true;
 }
 
-// 入队一层的 kernel 链 (x 已由 CPU 预量化, 片上不跑 qx8g); 层首由 w8gu2 挂门铃
+// 入队一层的 kernel 链 (x 已由 CPU 预量化; silu+qx8 已融进 w8gu2 尾部); 层首由 w8gu2 挂门铃
 void enqueue_layer(int c, int gate_seq, int done_seq) {
     Chip& ch = G_chips[c];
     char* scr = (char*)ch.d_scr;
-    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + UP_TGU, scr + UP_XREP, scr + UP_XAUX, ch.d_yall, 512, D_, ch.d_flag, gate_seq, 0), "w8gu2");
-    ck(ACLRT_LAUNCH_KERNEL(k_silu_qx8)(4, ch.st, ch.d_yall, scr + UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux), "silu_qx8");
+    ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + UP_TGU, scr + UP_XREP, scr + UP_XAUX, ch.d_yall, scr + UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux, 512, D_, ch.d_flag, gate_seq, 0), "w8gu2");
     ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8sp)(8, ch.st, ch.d_w, scr + UP_TDN, ch.d_hrep, ch.d_haux, ch.d_y, D_, FFE_, ch.d_flag, 0, done_seq), "w8sp");
 }
 
@@ -358,13 +392,15 @@ void upload_ring(int c, int m, const int* slots, const float* wv, const uint8_t*
     int64_t* tg = (int64_t*)(ch.pin + UP_TGU);
     int64_t* td = (int64_t*)(ch.pin + UP_TDN);
     for (int i = 0; i < TOPK_N; i++) {
-        uint64_t base = (uint64_t)m * LAYER_BYTES + (uint64_t)slots[i] * EXP_BYTES;
+        uint64_t g = (uint64_t)m * N_NPU_EXP + slots[i]; // 全局专家序号 -> 物理槽 (洞槽之后 +1)
+        uint64_t base = (g + (g >= (uint64_t)ch.hole ? 1 : 0)) * EXP_BYTES;
         tg[i] = (int64_t)base;
         td[i] = (int64_t)(base + GU_BYTES);
     }
     memcpy(ch.pin + UP_WV, wv, 32);
     ck(aclrtMemcpy(ch.d_scr, UP_TOTAL, ch.pin, UP_TOTAL, ACL_MEMCPY_HOST_TO_DEVICE), "h2d scr");
-    ck(aclrtMemcpy(ch.d_flag, 4, &gate_seq, 4, ACL_MEMCPY_HOST_TO_DEVICE), "ring");
+    if (ch.barf) *ch.barf = gate_seq; // BAR MMIO 敲铃 (数据 h2d 是同步拷贝, 返回即已落地; UC 写有序)
+    else ck(aclrtMemcpy(ch.d_flag, 4, &gate_seq, 4, ACL_MEMCPY_HOST_TO_DEVICE), "ring");
 }
 
 // ---- prefill chunk: 上传本层 x(f16 [T][6144], 须为 G_pfx_pin 这类 ACL pinned) + meta([etab][tix][wrt][hoff]), 入队 k_pf_gu + k_pf_down ----
@@ -381,12 +417,13 @@ void pf_run_layer(int c, int m, int T, int par, int32_t done_seq) { // 入队本
     char* tix = meta + 244 * 2 * 4;
     char* wrt = tix + (PF_T * 8 + 8) * 4;
     char* hoff = wrt + (PF_T * 8 + 8) * 4;
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, meta, hoff, tix, wrt, ch.d_pfx[par], ch.d_pfscr, ch.d_pfhp, m, T, ch.d_flag, 0, 0), "pf_gu");
-    ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, meta, hoff, tix, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[par], m, T, ch.d_flag, 0, done_seq), "pf_down");
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, meta, hoff, tix, wrt, ch.d_pfx[par], ch.d_pfscr, ch.d_pfhp, m, T, ch.hole, ch.d_flag, 0, 0), "pf_gu");
+    ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, meta, hoff, tix, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[par], m, T, ch.hole, ch.d_flag, 0, done_seq), "pf_down");
 }
 
 bool poll_done(int c, int32_t seq) { // 8 个 block 槽全部 >= seq
     Chip& ch = G_chips[c];
+    // 轮询不走 BAR 直读: 8 worker 的 MMIO 读流 (上行 completion) 与 y d2h/邻芯传输同向冲突, 实测 decode 等npu +2.2ms, memcpy 轮询反而最快
     ck(aclrtMemcpy(ch.f_pin, 512, (char*)ch.d_flag + 64, 512, ACL_MEMCPY_DEVICE_TO_HOST), "poll");
     for (int b = 0; b < 8; b++) if (ch.f_pin[b * 16] < seq) return false;
     return true;
@@ -419,6 +456,8 @@ void worker_park() { // worker 空闲且无请求: 睡到下一个请求
     G_run_cv.wait(lk, [] { return G_run.load(std::memory_order_relaxed) || G_stop.load(std::memory_order_relaxed); });
 }
 
+double pf_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
 void worker_main(int c) {
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "worker ctx");
     uint64_t seen = 0;
@@ -437,6 +476,7 @@ void worker_main(int c) {
         for (int m = 0; m < cnt; m++) {
             while (G_pub.load(std::memory_order_acquire) < m) {} // 等 main 发布本层数据 (热自旋)
             upload_ring(c, m, G_slots_sh, G_wv_sh, G_repaux_sh, base + m + 1);
+            if (ch.barf) for (double tr = pf_now(); pf_now() - tr < 100e-6;) {} // 链 ~140-155µs: 前段纯时钟自旋, 省下的 512B 轮询 d2h 不去挤同卡邻芯的传输
             while (!poll_done(c, base + m + 1)) {}
             ck(aclrtMemcpy(ch.y_pin, D_ * 4, ch.d_y, D_ * 4, ACL_MEMCPY_DEVICE_TO_HOST), "worker d2h");
             G_collect.fetch_add(1, std::memory_order_release);
@@ -454,7 +494,6 @@ std::atomic<uint64_t> G_pfx_done{0}; // 共享 pinned x 已就绪的最新 gen (
 
 double G_pf_t[8][4] = {}; // 每芯相位累计秒: 0 upload 1 launch 2 poll 3 y d2h (GLM_PROF 用)
 int G_pf_tn = 0;
-double pf_now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 void pf_worker(int c) { // 新批优先: 一发布立即上传+排队 (与在飞 kernel 重叠), 空闲时轮询收最老批的 y
     ck(aclrtSetCurrentContext(G_chips[c].ctx), "pf ctx");

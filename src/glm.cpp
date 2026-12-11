@@ -1672,12 +1672,12 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
     float wv[8] = {0.3f, 0.5f, 0.2f, 0.6f, 1.1f, 0.7f, 0.4f, 0.9f};
     static float x32[6144];
     for (int i = 0; i < 6144; i++) x32[i] = 0.03f * sinf(i * 0.37f);
-    const int NP = 9;
-    const char* names[NP] = {"qx8_cpu", "upload(scr+ring)", "ring_4B", "w8gu2", "silu_qx8", "w8sp", "d2h_y", "poll_1", "chain"};
+    const int NP = 8;
+    const char* names[NP] = {"qx8_cpu", "upload(scr+ring)", "ring_4B", "w8gu2(+silu)", "w8sp", "d2h_y", "poll_1", "chain"};
     double acc[NP] = {};
     char* scr = (char*)ch.d_scr;
     for (int it = -20; it < iters; it++) { // 阶段A: 每 kernel 同步计时 (gate_seq=0 直跑); 前 20 次热身不计
-        double t[8];
+        double t[7];
         t[0] = now_s();
         Npu::qx8_host(x32, 6144, G_repaux);
         t[1] = now_s();
@@ -1685,23 +1685,20 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
         t[2] = now_s(); // upload_ring 含 scr h2d + ring 4B, 拆分: 单独再敲一次 ring 测 4B 单价
         Npu::ck(aclrtMemcpy(ch.d_flag, 4, &ch.seq, 4, ACL_MEMCPY_HOST_TO_DEVICE), "b ring");
         t[3] = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + Npu::UP_TGU, scr + Npu::UP_XREP, scr + Npu::UP_XAUX, ch.d_yall, 512, 6144, ch.d_flag, 0, 0), "b w8gu2");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8gu2)(8, ch.st, ch.d_w, scr + Npu::UP_TGU, scr + Npu::UP_XREP, scr + Npu::UP_XAUX, ch.d_yall, scr + Npu::UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux, 512, 6144, ch.d_flag, 0, 0), "b w8gu2");
         Npu::ck(aclrtSynchronizeStream(ch.st), "b s1");
         t[4] = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_silu_qx8)(4, ch.st, ch.d_yall, scr + Npu::UP_WV, ch.d_hall, ch.d_hrep, ch.d_haux), "b silu_qx8");
-        Npu::ck(aclrtSynchronizeStream(ch.st), "b s2");
-        t[5] = now_s();
         Npu::ck(ACLRT_LAUNCH_KERNEL(k_gemm_w8sp)(8, ch.st, ch.d_w, scr + Npu::UP_TDN, ch.d_hrep, ch.d_haux, ch.d_y, 6144, 2048, ch.d_flag, 0, ch.seq), "b w8sp");
         Npu::ck(aclrtSynchronizeStream(ch.st), "b s3");
-        t[6] = now_s();
+        t[5] = now_s();
         Npu::ck(aclrtMemcpy(ch.y_pin, 6144 * 4, ch.d_y, 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "b y");
-        t[7] = now_s();
+        t[6] = now_s();
         bool ok = Npu::poll_done(chip, ch.seq);
         double tp = now_s();
         if (!ok) { fprintf(stderr, "❌ bench poll 未完成\n"); _Exit(1); }
         if (it < 0) continue;
-        for (int i = 0; i < 7; i++) acc[i] += t[i + 1] - t[i];
-        acc[7] += tp - t[7];
+        for (int i = 0; i < 6; i++) acc[i] += t[i + 1] - t[i];
+        acc[6] += tp - t[6];
     }
     for (int it = -20; it < iters; it++) { // 阶段B: 生产路径 (预下发整链 + ring + 轮询 + 收 y) 的端到端时延
         ++ch.seq;
@@ -1711,7 +1708,7 @@ void glm_npu_bench(int chip, int iters) { // 单芯链路分段计时 (moe 层 0
         Npu::upload_ring(chip, 0, slots, wv, G_repaux, ch.seq);
         while (!Npu::poll_done(chip, ch.seq)) {}
         Npu::ck(aclrtMemcpy(ch.y_pin, 6144 * 4, ch.d_y, 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "b y2");
-        if (it >= 0) acc[8] += now_s() - tb;
+        if (it >= 0) acc[7] += now_s() - tb;
     }
     fprintf(stderr, "ℹ️ NPU bench 芯%d x%d 次 (µs):", chip, iters);
     for (int i = 0; i < NP; i++) fprintf(stderr, " %s %.1f", names[i], acc[i] / iters * 1e6);
@@ -1744,10 +1741,10 @@ void glm_npu_pf_dbg(int chip, int moe_idx, int T, const uint8_t* xh, const int* 
         char* wrtp = tixp + (Npu::PF_T * 8 + 8) * 4;
         char* hoffp = wrtp + (Npu::PF_T * 8 + 8) * 4;
         double t0 = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, mp, hoffp, tixp, wrtp, ch.d_pfx[0], ch.d_pfscr, ch.d_pfhp, moe_idx, T, ch.d_flag, 0, 0), "pf_gu");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_gu)(8, ch.st, ch.d_w, mp, hoffp, tixp, wrtp, ch.d_pfx[0], ch.d_pfscr, ch.d_pfhp, moe_idx, T, ch.hole, ch.d_flag, 0, 0), "pf_gu");
         Npu::ck(aclrtSynchronizeStream(ch.st), "gu sync");
         double t1 = now_s();
-        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, mp, hoffp, tixp, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[0], moe_idx, T, ch.d_flag, 0, ch.seq), "pf_down");
+        Npu::ck(ACLRT_LAUNCH_KERNEL(k_pf_down)(8, ch.st, ch.d_w, mp, hoffp, tixp, ch.d_pfhp, ch.d_pfout, ch.d_pfy16[0], moe_idx, T, ch.hole, ch.d_flag, 0, ch.seq), "pf_down");
         Npu::ck(aclrtSynchronizeStream(ch.st), "down sync");
         fprintf(stderr, "ℹ️ pf 分段: gu %.2fms, down %.2fms\n", (t1 - t0) * 1e3, (now_s() - t1) * 1e3);
         Npu::ck(aclrtMemcpy(y_out, (uint64_t)T * 6144 * 4, ch.d_pfout, (uint64_t)T * 6144 * 4, ACL_MEMCPY_DEVICE_TO_HOST), "pf dbg y");

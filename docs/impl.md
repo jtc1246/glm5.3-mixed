@@ -7,7 +7,7 @@
 - 单一 `libglm.so` (src/compile.sh 一键编译): glm.cpp (host 主体) 静态链接 Ascend C kernel 库, CUDA kernel 以 fatbin 嵌入由 driver API 加载; python 侧 ctypes 直调, 无任何推理框架依赖
 - 设备分工: GPU = 注意力全链 (MLA + DSA) + KV/indexer 缓存 + 共享专家/dense + 每层 12 个驻留路由专家 + lm_head; 8x NPU = 其余 244 个路由专家纯 TP (每芯 gate/up 256 行 + down 256 列切片); 专家计算 decode 为 W4A8, prefill 为 fp16 激活 (2026-12-11 起, W4 权重片上反量化 fp16 mmad, 消 per-128 组 epilogue 的 V 墙)
 - 线程模型: main (调度/路由/归约) + 每芯 2 个常驻自旋 worker (`worker_main` 服务 decode, `pf_worker` 服务 prefill), 发布/完成全部走原子计数, 热路径零锁
-- host↔NPU 同步原语: doorbell — 发布 = 4B h2d 写旗, 完成 = kernel 末尾标量写 GM 槽 (dcci 回写, 每 block 一个 64B 隔离 cacheline), host 512B d2h 轮询; 全程同步 aclrtMemcpy (310P 的 async 拷贝走慢路径, 禁用)
+- host↔NPU 同步原语: doorbell — 发布 = 写旗 (**敲铃走 BAR MMIO 直写 ~0.14µs**, src/bar.h: 标志页 = 权重 blob 内 BAR 可见页, blob 多分配一个专家槽当 "洞", 专家寻址按洞号重映射, 探测 ~0s 零分配; GLM_NPU_NOBAR=1 或未命中退回 4B h2d), 完成 = kernel 末尾标量写 GM 槽 (dcci 回写, 每 block 一个 64B 隔离 cacheline), host 512B d2h 轮询 (**轮询不走 BAR 直读**: 8 worker 的 MMIO 读流与 y d2h/邻芯传输同向冲突, 实测 decode +2.2ms, 已证伪; worker 敲铃后先纯时钟自旋 ~100µs 再轮询); 数据全程同步 aclrtMemcpy (310P 的 async 拷贝走慢路径, 禁用)
 
 ## 2. 权重加载 (格式转换全部在加载期, 磁盘文件只读)
 
@@ -22,7 +22,7 @@
 - GPU 链: embed → 每层 [add_norm → qa+kva 合并 gemv (q4_K fp16 内积, split-k 版用于 o_proj) → q_b → rope+kv norm 融合入 KV 缓存 → (indexer 层) k 入缓存 + 打分 mma + radix top-2048 → q_latent (f32 标量) → k_attn_sel 8头/block x16 段 split + merge → uv 原位解码 → o_proj → gate gemv 直写映射 pinned + 尾字] → lm_head Q8_0 gemv
 - **DSA**: 打分 = `k_idx_score` (mma 版, 详见 §5), top-2048 = 3 轮 11/11/10bit 精确 radix select + 有序压缩 (tie 取小 t, 与 torch 语义一致), 单 query 版 9 个 kernel 全在 graph 内; 21 个 indexer 层算, 其余层复用 G_sel; n_tok<=2048 整链早退走因果全注意力
 - CPU (藏在 GPU/NPU 执行后面): sigmoid+bias top8 路由 (partial_sort, ~3µs) → 驻留专家查表 (映射 pinned [cnt|off x8|w x8], 零命中早退) → x 量化 qx8_avx512 (与片上 kernel 逐字节一致; CPU 无 AVX512 时用逐字节一致的 qx8_avx2) → 发布 NPU → 收 8 芯 partial 归约 (零拷贝折入下一层 add_norm)
-- NPU 每层链 (worker 整 token 预下发, 门铃挂在首 kernel): `k_gemm_w8gu2` (NI=16, 每核独吞一专家, 8 专家查表一次 launch) → `k_silu_qx8` (silu+h 量化融合) → `k_gemm_w8sp` (down 组合 gemv, per-sp 指针表一次算 8 专家 partial 和); 单芯链 ~158µs, u8 mmad W4A8
+- NPU 每层链 (worker 整 token 预下发, 门铃挂在首 kernel): `k_gemm_w8gu2` (NI=16, 每核独吞一专家, 8 专家查表一次 launch; **尾部融合 silu+qx8**, 每核 1 专家 = 2 组不跨核, 指令序与原独立 k_silu_qx8 逐位一致) → `k_gemm_w8sp` (down 组合 gemv, per-sp 指针表一次算 8 专家 partial 和); 单芯链 ~139-147µs (融合前 3 kernel ~150-155), u8 mmad W4A8
 - GPU↔CPU 热路径零 cuMemcpy/零 stream sync: gate/logits 走设备直写映射 pinned + k_flag 尾字, NPU 归约汇合 = k_spin_ge GPU doorbell 自旋
 
 ## 4. prefill 路径 (chunk 批量 + 跨 chunk 错层流水)
@@ -74,14 +74,15 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 | GLM_PF_CHUNK | 缩小 prefill chunk 做对照 |
 | GLM_PF_PIPE=0 | 关跨 chunk 流水 (串行对拍) |
 | GLM_ATTN_MMA=0 | prefill 注意力回退标量旧核 (对拍) |
+| GLM_NPU_NOBAR=1 | 关 BAR 探测/敲铃 (doorbell 全走 memcpy) |
 | GLM_PF_TIME=1 | 单芯 dbg 路径分段计时 gu/down |
 | GLM_TEST_ROWCMP=1 | test_layer 输出逐行字节对比 |
 
-## 7. 当前性能 (2026-12-11 实测, prefill fp16 后)
+## 7. 当前性能 (2026-12-11 实测, prefill fp16 + silu 融合 + BAR 敲铃后)
 
-decode (glm_bench_pos, ms/token): 1k 30.6 / 4k 31.5 / 32k 31.8 / 131k 32.2 / 262k 32.3 / 524k 33.1 / **1M 34.3 (29.1 tok/s)**; ctx 曲线 1k→1M 仅 +4ms (打分 mma 后); prefill fp16 改造不动 decode (test_layer 回归过)。
+decode (glm_bench_pos, ms/token): 1k 30.1 / 4k 31.4 / 32k 31.6 / 131k 31.9 / 262k 32.3 / 524k 33.1 / **1M 34.5 (29.0 tok/s)**; ctx 曲线 1k→1M 仅 +4ms (打分 mma 后); silu 融合 + BAR 敲铃浅 ctx −0.3~0.5ms, 深 ctx 持平 (噪声内)。
 
-prefill: **20k 整段 596 tok/s** (needle 实测, i8 版 548); 按深度 (bench_pf_ctx, 一对 2048): 浅 496 / 131k 459 / 262k 428 / 524k 372 / **1M 291 tok/s** (i8 版 478/428/403/353/280)。
+prefill: **20k 整段 ~596 tok/s** (needle 实测, i8 版 548); 按深度 (bench_pf_ctx, 一对 2048): 浅 496 / 131k 459 / 262k 428 / 524k 372 / **1M 291 tok/s** (i8 版 478/428/403/353/280)。
 
 每 MoE 层分解 (20k, 流水态): NPU 批 ~19.4ms (kernel 18.3 + 上传/回读已重叠) 为瓶颈, GPU front ~12ms (投影 1.6 + indexer 0.9 + attn 5.5 + o 1.4 + gate + 驻留四连 ~1.3) 藏于其下, 可见等待 ~7ms + 归约 ~1.8ms。深 ctx 增量 = indexer 打分线性项 (GPU) + radix 扫描 + attn gather 的 DRAM 命中变差。
 
