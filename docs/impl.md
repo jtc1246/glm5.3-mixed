@@ -1,6 +1,6 @@
 # 引擎实现 (当前版)
 
-2026-12-02。本文只描述推理引擎 (前向) 的当前实现; 历史版本、被否决的方案与调优过程见 notes/opt_history.md, 分配与量化方案见 allocation_and_quant.md, 磁盘权重布局见 local_format.md。服务侧 (C++ 生成线程与 token 队列、采样快路径、磁盘前缀缓存 src/cache.h、函数调用状态机) 见 server.md, 自定义采样 (wasm) 见 custom_sampler.md。
+2026-12-02, 性能数字 2026-12-11 更新。本文只描述推理引擎 (前向) 的当前实现; 历史版本、被否决的方案与调优过程见 notes/opt_history.md, 分配与量化方案见 allocation_and_quant.md, 磁盘权重布局见 local_format.md。服务侧 (C++ 生成线程与 token 队列、采样快路径、磁盘前缀缓存 src/cache.h、函数调用状态机) 见 server.md, 自定义采样 (wasm) 见 custom_sampler.md。
 
 ## 1. 总览
 
@@ -82,7 +82,7 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 
 decode (glm_bench_pos, ms/token): 1k 30.1 / 4k 31.4 / 32k 31.6 / 131k 31.9 / 262k 32.3 / 524k 33.1 / **1M 34.5 (29.0 tok/s)**; ctx 曲线 1k→1M 仅 +4ms (打分 mma 后); silu 融合 + BAR 敲铃浅 ctx −0.3~0.5ms, 深 ctx 持平 (噪声内)。
 
-prefill: **20k 整段 ~596 tok/s** (needle 实测, i8 版 548); 按深度 (bench_pf_ctx, 一对 2048): 浅 496 / 131k 459 / 262k 428 / 524k 372 / **1M 291 tok/s** (i8 版 478/428/403/353/280)。
+prefill: **20k 整段 ~596 tok/s** (needle 实测, i8 版 548); 按深度 (bench_pf_ctx, 一对 2048): 浅 496 / 131k 459 / 262k 428 / 524k 372 / **1M 291 tok/s** (i8 版 478/428/403/353/280)。⚠️ bench_pf_ctx 是**孤立测一对** (无跨 chunk 错层流水), 比持续大请求低 ~15-20%; API 实测的持续吞吐 (浅 ~605 / 960k ~330, 流水全开) 见 README 性能测试与 prefill 曲线, 两者不矛盾, 口径不同。
 
 每 MoE 层分解 (20k, 流水态): NPU 批 ~19.4ms (kernel 18.3 + 上传/回读已重叠) 为瓶颈, GPU front ~12ms (投影 1.6 + indexer 0.9 + attn 5.5 + o 1.4 + gate + 驻留四连 ~1.3) 藏于其下, 可见等待 ~7ms + 归约 ~1.8ms。深 ctx 增量 = indexer 打分线性项 (GPU) + radix 扫描 + attn gather 的 DRAM 命中变差。
 

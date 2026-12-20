@@ -1,6 +1,6 @@
 # glm5.3-mixed
 
-GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
+GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4 张量并行, decode A8 / prefill fp16 激活)。自研引擎, 不依赖推理框架。
 
 当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~30ms/token (~34 tok/s)**, 256k 31.3 tok/s, **960k 29.4 tok/s (34ms)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms 量级); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU 两阶段 i8xi8 mmad, 专家激活 fp16, decode 仍 W4A8) **短上下文端到端 ~647 tok/s (输入 2000 的首 token 延迟折合, 不同长度中最快), 960k 深度 ~330 tok/s (单请求 0→960k 平均 432)**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 [docs/impl.md](docs/impl.md), 版本历史见 [notes/opt_history.md](notes/opt_history.md))。
 
@@ -8,7 +8,7 @@ GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专�
 
 测量全部通过 OpenAI 兼容服务的流式接口完成 (`tests/bench_api.py`, 客户端只用标准库计时, 服务端代码零改动), commit `63eb267`, 服务默认采样 (thinking 开, effort max, seed 固定), 问题设计为连续书写整数 (模型会一直续写不停)。
 
-输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开; ≥1024 的上下文由磁盘前缀缓存命中还原 (960k 的还原加载仅 ~8s):
+输出 (decode): 客户端逐 SSE 事件计时 (每个事件恰好一个 token), 收满目标数量后主动断开; ≥1024 的上下文由磁盘前缀缓存命中还原 (960k 命中: 从盘还原 983049 token ≈ 50GB 到吐出首 token 共 ~7.3s, 3 次中位; O_DIRECT 读, 与 page cache 冷热无关):
 
 | 上下文 | 输出 token 数 | decode 速度 |
 |---|---|---|
