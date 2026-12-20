@@ -2,7 +2,7 @@
 
 GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专家/部分路由专家) + 4x Atlas 300I Duo 共 8x 310P3 (路由专家 W4A8 张量并行)。自研引擎, 不依赖推理框架。
 
-当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~30ms/token (~34 tok/s)**, 256k 31.3 tok/s, **960k 29.4 tok/s (34ms)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms 量级); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU 两阶段 i8xi8 mmad, 专家激活 fp16, decode 仍 W4A8) **浅层 ~605 tok/s, 960k 深度 ~330 tok/s (单请求 0→960k 平均 432)**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 [docs/impl.md](docs/impl.md), 版本历史见 [notes/opt_history.md](notes/opt_history.md))。
+当前状态: 端到端可用, **1M 上下文** (DSA top-2048 稀疏注意力 + Q8_0 KV, 全驻 GPU)。单流 decode 短 ctx **~30ms/token (~34 tok/s)**, 256k 31.3 tok/s, **960k 29.4 tok/s (34ms)** (打分 mma 后 ctx 曲线 1k→1M 仅 +4ms 量级); prefill 批量 (chunk 1024 跨 chunk 错层流水, GPU tensor core 全链 + NPU 两阶段 i8xi8 mmad, 专家激活 fp16, decode 仍 W4A8) **短上下文端到端 ~647 tok/s (输入 2000 的首 token 延迟折合, 不同长度中最快), 960k 深度 ~330 tok/s (单请求 0→960k 平均 432)**。数值逐层与 numpy 参考对照通过, DSA 选择与参考逐元素一致, 流水与串行输出逐位一致, 2.6k/20k 大海捞针通过 (当前实现见 [docs/impl.md](docs/impl.md), 版本历史见 [notes/opt_history.md](notes/opt_history.md))。
 
 ## 性能测试
 
@@ -26,6 +26,7 @@ GLM-5.3 (753B MoE) 的本地混合推理: 1x RTX 6000D (注意力/KV/共享专�
 | 输入 token 数 | 首 token 延迟 | 折合 tok/s (整段平均) |
 |---|---|---|
 | 960 | 2.57s | 373 |
+| 2000 | 3.09s | 647 |
 | 4000 | 6.43s | 622 |
 | 8150 | 13.51s | 603 |
 | 16300 | 27.44s | 594 |
