@@ -349,6 +349,7 @@ void init(const char* dir) {
     for (auto& t : ths) t.join();
     ck(aclrtSetCurrentContext(G_chips[0].ctx), "pin ctx");
     for (int b = 0; b < 2; b++) ck(aclrtMallocHost((void**)&G_pfx_pin[b], (uint64_t)PF_T * D_ * 2), "MallocHost pfx");
+    if (getenv("GLM_NPU_NOBAR")) fprintf(stderr, "ℹ️ GLM_NPU_NOBAR 已设置, doorbell 全走 memcpy\n");
     if (!getenv("GLM_NPU_NOBAR") && Bar::open_map()) { // doorbell 标志页探测: 片上 kernel 给 blob 打标签 (权重未载, 覆盖无妨), 扫窗口找可见页
         int32_t seeds[NCHIP];
         for (int c = 0; c < NCHIP; c++) {
@@ -372,6 +373,8 @@ void init(const char* dir) {
             ch.barf = bars[c];
             ck(aclrtMemset(ch.d_flag, 4096, 0, 4096), "flag 清零");
         }
+    } else {
+        fprintf(stderr, "⚠️ BAR 标志页探测: 0/%d 芯命中 (无 BAR 窗口), 全部 doorbell 走 memcpy\n", NCHIP);
     }
     load_all(dir);
     G_npu_on = true;
