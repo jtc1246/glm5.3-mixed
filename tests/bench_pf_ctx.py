@@ -3,10 +3,10 @@ import ctypes
 import os
 import time
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
-lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
+lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 N = 2048
 toks = (ctypes.c_int * N)(*([100] * N))
 for pos in [0, 32768, 131072, 262144, 524288, 1000000]:

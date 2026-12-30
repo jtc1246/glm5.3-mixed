@@ -8,8 +8,9 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import glm_tok
 import server
 
-MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
-glm_tok.load(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+glm_tok.load(f"{MODEL}/tokenizer.json")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 lib = ctypes.CDLL(f"{ROOT}/src/cmake_build/libglm.so")
 lib.glm_init.argtypes = [ctypes.c_char_p, ctypes.c_int]
@@ -18,7 +19,7 @@ lib.glm_step.argtypes = [ctypes.c_int, ctypes.c_void_p]
 lib.glm_sample.restype = ctypes.c_int
 lib.glm_sample.argtypes = [ctypes.c_void_p, ctypes.c_float, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
 lib.glm_seed.argtypes = [ctypes.c_uint64]
-lib.glm_init(f"{MODELS}/glm53_local".encode(), 0)
+lib.glm_init(LOCAL.encode(), 0)
 VOCAB, THINK_END = 154880, 154842
 EOS = {154820, 154827, 154829}
 logits = np.zeros(VOCAB, dtype=np.float32)

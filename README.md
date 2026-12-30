@@ -67,17 +67,17 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 - `resources/` — `WAMR-2.4.5.tar.gz` (自定义采样用的 wasm 解释器源码), `pf_curve_960k.*` (README 的 prefill 曲线与原始数据), `records/` (accuracy.md 的原始记录)
 - `scripts/` — 权重管线: HF 范围下载、fp8→q4_K 转换、专家整合、纯二进制导出、显存预算计算器
 - `hf_mirror/` — glm53_local 的 HF 镜像管线 (自包含, 依赖 libggml-base.so 已入库): 入口 hf_mirror_npu_experts.py 与 hf_mirror_cuda.sh, 从源仓库固定 commit 流式复现全部权重文件、与 glm53_local_manifest.json 逐字节比对后上传并校验远端 sha256, 无状态可换仓库重跑
-- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重根目录用 GLM_MODELS): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现); 服务相关的测试 (tokenizer/模板/缓存/续写/函数调用/自定义采样等) 见 [docs/server.md](docs/server.md) 第 5 节, `bench_api.py` 是上面性能测试的客户端
+- `tests/` — 保留的长期测试 (仓库内路径自推导, 任意目录可运行; 权重目录用 GLM_MODELS, tokenizer 目录用 GLM_POLLARD): test_layer (逐层数值对照 vs numpy), test_prefill (批量 prefill vs 逐 token 一致性), test_needle (大海捞针端到端, 参数为目标 ctx), test_idx_mma (indexer 打分 kernel vs numpy f32), cmp_run (改动前后 logits 对照工具), dbg_pipe (prefill 配置间逐位对拍: logits + 采样位 KV), bench_ctx (各 ctx decode 压测), bench_pf_ctx (各深度 prefill 压测), probe_pf_scaling (NPU prefill kernel 固定成本探针), fp8_ref (e4m3 numpy 参考实现); 服务相关的测试 (tokenizer/模板/缓存/续写/函数调用/自定义采样等) 见 [docs/server.md](docs/server.md) 第 5 节, `bench_api.py` 是上面性能测试的客户端
 - `vendor/` — 入库的第三方参考: gguf-py (官方 q4_K 解码) 与 compressed-tensors 解包 helper。离线量化 (scripts/convert_cuda_q4k.py) 用的 q4_K 编码器是入库的 `hf_mirror/libggml-base.so` ([llama.cpp](https://github.com/ggml-org/llama.cpp) commit `b80ec40d` 的编译产物, 与当初量化用的逐字节相同), 不需要另外 clone llama.cpp
 
 ## 权重
 
-权重不在本仓库, 默认位于 `/root/local_llm/models/` (本人本机路径; 所有脚本/工具可用环境变量 `GLM_MODELS` 改权重根目录):
+权重不在本仓库, 两个目录各由一个环境变量控制完整路径 (默认值为本人本机路径): `GLM_MODELS` = 引擎权重目录 (默认 /mnt/tmp/glm53_local), `GLM_POLLARD` = tokenizer/模板所在目录 (默认 /mnt/tmp/glm53_pollard_gptq):
 
-- `glm53_local/` — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
+- 引擎权重目录 (`$GLM_MODELS`) — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
 - 下载: 全部 84 个文件的完整 HF 镜像 [jtc1246/glm5.3-mixed-huawei-cuda](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda) (revision [`4cea91a5`](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda/tree/4cea91a514229f739db005f3ccca33f8c30cf86f), 远端 LFS sha256 与本地逐字节一致, 含逐文件清单 glm53_local_manifest.json 与生成日志 mirror.log)
 - 来源: 专家取自 [bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ) (int4 sym g128, GPTQ), 非专家取官方 [zai-org/GLM-5.3](https://huggingface.co/zai-org/GLM-5.3) FP8 原值本地一次量化为 q4_K; tokenizer/chat 模板用官方原版
-- **tokenizer 与模板 (必需, 不在上述镜像里)**: 服务和测试还需要 `tokenizer.json` + `chat_template.jinja` (官方原版, 共 ~20MB), 单独下载 [tokenizer.json](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/tokenizer.json) 和 [chat_template.jinja](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/chat_template.jinja), 放在 `$GLM_MODELS/glm53_pollard_gptq/` 下 (各脚本的默认位置, server 也可用 `--tokenizer` 指定)
+- **tokenizer 与模板 (必需, 不在上述镜像里)**: 服务和测试还需要 `tokenizer.json` + `chat_template.jinja` (官方原版, 共 ~20MB), 单独下载 [tokenizer.json](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/tokenizer.json) 和 [chat_template.jinja](https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/chat_template.jinja), 放在 `$GLM_POLLARD` 目录下 (各脚本的默认位置, server 也可用 `--tokenizer` 指定)
 
 ## 环境与构建
 

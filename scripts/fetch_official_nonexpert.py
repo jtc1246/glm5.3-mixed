@@ -2,8 +2,8 @@
 import json, os, sys, time, queue, threading, urllib.request
 
 HDR_DIR = sys.argv[1] if len(sys.argv) > 1 else sys.exit('用法: fetch_official_nonexpert.py <headers目录 (调研期抓的 safetensors 头部, 不在仓库)>')
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-OUT_DIR = f'{MODELS}/glm53_official_nonexpert'
+OUT_BASE = os.environ.get('GLM_NONEXPERT', '/mnt/tmp/glm53_official_nonexpert')  # 官方非专家原值目录  # 权重根目录 (环境变量可覆盖)
+OUT_DIR = OUT_BASE
 OUT_PATH = os.path.join(OUT_DIR, 'nonexpert.safetensors')
 PROG_PATH = OUT_PATH + '.progress'
 BASE = 'https://huggingface.co/zai-org/GLM-5.3/resolve/main/'

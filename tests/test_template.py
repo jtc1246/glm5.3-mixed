@@ -8,11 +8,11 @@ from tokenizers import Tokenizer
 import glm_tok
 import server
 
-MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
-glm_tok.load(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
-full = Tokenizer.from_file(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+glm_tok.load(f"{MODEL}/tokenizer.json")
+full = Tokenizer.from_file(f"{MODEL}/tokenizer.json")
 env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"]) # 与 transformers 的 jinja 配置一致
-tpl = env.from_string(open(f"{MODELS}/glm53_pollard_gptq/chat_template.jinja", encoding="utf-8").read())
+tpl = env.from_string(open(f"{MODEL}/chat_template.jinja", encoding="utf-8").read())
 fails = 0
 
 

@@ -3,8 +3,7 @@ import os
 import ctypes, sys, time
 import numpy as np
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-LOCAL = f'{MODELS}/glm53_local'
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 VOCAB = 154880
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))  # 仓库根 (脚本可在任意位置运行)
 lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')

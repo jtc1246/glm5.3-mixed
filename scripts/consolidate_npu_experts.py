@@ -3,9 +3,10 @@
 #         | gate_scale[256个][2048,48]bf16 | up_scale 同 | down_scale[256个][6144,16]bf16
 import json, struct, sys, os, time
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-SRC = f'{MODELS}/glm53_pollard_gptq'
-OUT = f'{MODELS}/glm53_local/npu_experts'
+SRC_DIR = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # pollard 原始分片目录
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录  # 权重根目录 (环境变量可覆盖)
+SRC = SRC_DIR
+OUT = f'{LOCAL}/npu_experts'
 SHAPES = {'gate': ([2048, 768], [2048, 48]), 'up': ([2048, 768], [2048, 48]), 'down': ([6144, 256], [6144, 16])}
 LAYER_BYTES = 3 * 256 * (2048 * 768 * 4) + 3 * 256 * (2048 * 48 * 2)
 

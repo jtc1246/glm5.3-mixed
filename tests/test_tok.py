@@ -5,8 +5,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 from tokenizers import Tokenizer
 import glm_tok
 
-MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
-PATH = f"{MODELS}/glm53_pollard_gptq/tokenizer.json"
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+PATH = f"{MODEL}/tokenizer.json"
 t0 = time.time()
 glm_tok.load(PATH)
 print(f"ℹ️ glm_tok.load {time.time() - t0:.2f}s", flush=True)
@@ -51,7 +51,7 @@ for root, _, fs in os.walk(repo):
     for f in fs:
         if f.endswith((".py", ".md", ".cpp", ".h", ".cu", ".txt", ".sh", ".json", ".jinja")):
             texts.append(open(os.path.join(root, f), errors="replace").read())
-texts.append(open(f"{MODELS}/glm53_pollard_gptq/chat_template.jinja").read())
+texts.append(open(f"{MODEL}/chat_template.jinja").read())
 n = sum(chk(s, f"真实文本 {k}") for k, s in enumerate(texts))
 print(f"{'✅' if not fails else '❌'} 真实文本 {len(texts)} 段, {n} tokens, 失败 {fails}", flush=True)
 

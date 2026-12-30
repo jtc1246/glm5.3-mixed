@@ -12,13 +12,13 @@ import glm
 import glm_tok
 import server
 
-MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
-glm_tok.load(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
-full = Tokenizer.from_file(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+glm_tok.load(f"{MODEL}/tokenizer.json")
+full = Tokenizer.from_file(f"{MODEL}/tokenizer.json")
 env = jinja2.Environment(trim_blocks=True, lstrip_blocks=True, extensions=["jinja2.ext.loopcontrols"])
 env.filters["tojson"] = lambda x, ensure_ascii=False, **kw: json.dumps(x, ensure_ascii=ensure_ascii, **kw) # transformers 的 tojson (jinja 自带的会排序 key 并转义 <>&)
 env.tests["string"] = lambda x: isinstance(x, str)
-tpl = env.from_string(open(f"{MODELS}/glm53_pollard_gptq/chat_template.jinja", encoding="utf-8").read())
+tpl = env.from_string(open(f"{MODEL}/chat_template.jinja", encoding="utf-8").read())
 C = glm_tok.CTL
 enc = glm_tok.encode
 fails = 0

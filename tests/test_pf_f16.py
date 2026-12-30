@@ -6,8 +6,8 @@ import sys
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
-LOCAL = f'{MODELS}/glm53_local'
+
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 T, D, FFE, NSLOT = 128, 6144, 2048, 244
 MOE, CHIP = 0, 0
 EXP_P, EXP_S = 6291456, 196608

@@ -180,10 +180,10 @@ def test_long(): # 一直不返回结束 token: 生成到上下文用完, finish
 
 def main():
     global G_base, G_args
-    models = os.environ.get("GLM_MODELS", "/root/local_llm/models")
+    pollard = os.environ.get("GLM_POLLARD", "/mnt/tmp/glm53_pollard_gptq")
     p = argparse.ArgumentParser()
     p.add_argument("--base", default="http://127.0.0.1:8000/v1")
-    p.add_argument("--tokenizer", default=f"{models}/glm53_pollard_gptq/tokenizer.json", help="tokenizer.json 路径 (回放测试用 glm_tok 分词)")
+    p.add_argument("--tokenizer", default=f"{pollard}/tokenizer.json", help="tokenizer.json 路径 (回放测试用 glm_tok 分词)")
     p.add_argument("--example", default=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "wasm_sampler/examples/top_k.cpp"))
     p.add_argument("--long", action="store_true", help="另测一直生成到上下文用完 (上下文大时很慢)")
     G_args = p.parse_args()

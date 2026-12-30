@@ -8,10 +8,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, 'tests'))
 import fp8_ref
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 os.environ['GLM_NPU'] = '0'  # 轻量 init, 不加载 NPU
 lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
-lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
+lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 rng = np.random.default_rng(3)
 for n, nq in ((2080, 1), (50000, 5), (131072, 16)):  # 奇数 nq 覆盖尾组, 2080 覆盖刚过阈值
     kc = rng.integers(0, 256, (n, 128), dtype=np.uint8)

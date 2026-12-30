@@ -3,9 +3,10 @@
 import json, struct, sys, os
 import numpy as np
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-SRC = f'{MODELS}/glm53_cuda_part/cuda_weights.safetensors'
-OUT = f'{MODELS}/glm53_local/cuda'
+CUDA_PART = os.environ.get('GLM_CUDA_PART', '/mnt/tmp/glm53_cuda_part')  # cuda 中间产物目录
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录  # 权重根目录 (环境变量可覆盖)
+SRC = f'{CUDA_PART}/cuda_weights.safetensors'
+OUT = f'{LOCAL}/cuda'
 IDX_LAYERS = [0, 1, 2] + list(range(6, 75, 4))  # 21 个 indexer 层
 f = open(SRC, 'rb')
 hn = struct.unpack('<Q', f.read(8))[0]

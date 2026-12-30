@@ -4,9 +4,9 @@ import os
 import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
-lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
+lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 T, D, NSLOT = 1024, 6144, 244
 rng = np.random.default_rng(7)
 x = (rng.standard_normal((T, D)) * 0.5).astype(np.float16)

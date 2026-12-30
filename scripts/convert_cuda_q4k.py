@@ -8,9 +8,10 @@ sys.path.insert(0, f'{ROOT}/vendor')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-SRC = f'{MODELS}/glm53_official_nonexpert/nonexpert.safetensors'
-OUT_DIR = f'{MODELS}/glm53_cuda_part'
+NONEXPERT = os.environ.get('GLM_NONEXPERT', '/mnt/tmp/glm53_official_nonexpert')  # 官方非专家原值目录
+CUDA_PART = os.environ.get('GLM_CUDA_PART', '/mnt/tmp/glm53_cuda_part')  # cuda 中间产物目录  # 权重根目录 (环境变量可覆盖)
+SRC = f'{NONEXPERT}/nonexpert.safetensors'
+OUT_DIR = CUDA_PART
 OUT = os.path.join(OUT_DIR, 'cuda_weights.safetensors')
 Q4_K, ROW_BYTES_PER_256 = 12, 144
 CONVERT_SUFFIX = ('self_attn.q_a_proj.weight', 'self_attn.q_b_proj.weight', 'self_attn.kv_a_proj_with_mqa.weight', 'self_attn.kv_b_proj.weight', 'self_attn.o_proj.weight', 'shared_experts.gate_proj.weight', 'shared_experts.up_proj.weight', 'shared_experts.down_proj.weight', 'mlp.gate_proj.weight', 'mlp.up_proj.weight', 'mlp.down_proj.weight')  # mlp.xx_proj 只有 dense 层 0-2 存在 (专家不在本文件)

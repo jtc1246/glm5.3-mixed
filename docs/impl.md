@@ -64,7 +64,8 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 
 | 变量 | 作用 |
 |---|---|
-| GLM_MODELS | 权重根目录 (默认 /root/local_llm/models) |
+| GLM_MODELS | 引擎权重目录完整路径 (默认 /mnt/tmp/glm53_local) |
+| GLM_POLLARD | tokenizer/模板目录完整路径 (默认 /mnt/tmp/glm53_pollard_gptq) |
 | GLM_CTX | KV 容量 (默认 1048576); 开 GLM_KV_CPU 时变为 GPU 段行数 (允许 0, 该模式下请显式设置) |
 | GLM_KV_CPU=1 | 开启 KV host 分层 (见 §2), 不设置为全 GPU 老路径 |
 | GLM_KV_CPU_CTX | host 段 token 数 (开启时必填, ≥1); 总容量 = GLM_CTX + 此值, 超过 1048576 报错 |

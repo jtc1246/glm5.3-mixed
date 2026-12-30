@@ -27,10 +27,10 @@ if out == 'cmpkv':  # 用法: dbg_pipe.py 0 a_kv.npy b_kv.npy cmpkv — 定位�
     sys.exit(1)
 os.environ['GLM_PF_CHUNK'] = chunk
 os.environ['GLM_PF_PIPE'] = pipe
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 lib = ctypes.CDLL(f'{ROOT}/src/cmake_build/libglm.so')
-lib.glm_init(ctypes.c_char_p(f'{MODELS}/glm53_local'.encode()), 0)
+lib.glm_init(ctypes.c_char_p(LOCAL.encode()), 0)
 toks = [(1000 + i * 37 % 50000) for i in range(n)]
 ta = (ctypes.c_int * n)(*toks)
 logits = np.zeros(154880, dtype=np.float32)

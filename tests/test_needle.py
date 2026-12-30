@@ -5,9 +5,8 @@ import numpy as np
 import jinja2
 from tokenizers import Tokenizer
 
-MODELS = os.environ.get('GLM_MODELS', '/root/local_llm/models')  # 权重根目录 (环境变量可覆盖)
-LOCAL = f'{MODELS}/glm53_local'
-MODEL = f'{MODELS}/glm53_pollard_gptq'
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 VOCAB = 154880
 EOS = {154820, 154827, 154829}
 N_TARGET = int(sys.argv[1]) if len(sys.argv) > 1 else 20000

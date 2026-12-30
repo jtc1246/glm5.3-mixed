@@ -7,12 +7,13 @@ import glm
 import glm_tok
 import server
 
-MODELS = os.environ.get("GLM_MODELS", "/root/local_llm/models")
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "prefix_cache_tmp") # 测试专用缓存目录, 每次清空重建
 shutil.rmtree(CACHE, ignore_errors=True)
 os.makedirs(CACHE)
-glm_tok.load(f"{MODELS}/glm53_pollard_gptq/tokenizer.json")
-glm.load(f"{MODELS}/glm53_local", 0, cache_dir=CACHE)
+glm_tok.load(f"{MODEL}/tokenizer.json")
+glm.load(LOCAL, 0, cache_dir=CACHE)
 fails = 0
 
 
