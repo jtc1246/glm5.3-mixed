@@ -8,7 +8,7 @@ import glm_tok
 import server
 
 LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/root/local_llm/repos/outside/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 glm_tok.load(f"{MODEL}/tokenizer.json")
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 lib = ctypes.CDLL(f"{ROOT}/src/cmake_build/libglm.so")

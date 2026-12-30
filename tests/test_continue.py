@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import glm_tok
 import server
 
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/root/local_llm/repos/outside/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 glm_tok.load(f"{MODEL}/tokenizer.json")
 C = glm_tok.CTL
 enc = glm_tok.encode

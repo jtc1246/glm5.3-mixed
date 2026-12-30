@@ -7,7 +7,7 @@ import jinja2
 from tokenizers import Tokenizer
 
 LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/root/local_llm/repos/outside/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 VOCAB = 154880
 EOS = {154820, 154827, 154829}
 

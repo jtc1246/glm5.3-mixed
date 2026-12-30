@@ -11,7 +11,7 @@ import glm_tok
 PADS = ("", "的", "7 ", "的7 ", "7 7 ", "的7 7 ", "7 7 7 ", "的7 7 7 ")  # 放 content 最前的微调填充, 逐个试到恰好相等
 p = argparse.ArgumentParser()
 p.add_argument("--base", default="http://127.0.0.1:8006/v1")
-p.add_argument("--tokenizer", default=os.environ.get("GLM_POLLARD", "/mnt/tmp/models/glm53_pollard_gptq") + "/tokenizer.json")
+p.add_argument("--tokenizer", default=os.environ.get("GLM_POLLARD", "/root/local_llm/repos/outside/glm53_pollard_gptq") + "/tokenizer.json")
 p.add_argument("--cache-dir", default=None, help="服务端的缓存目录 (监视用, 必须与服务端一致; bigpf 阶段必填)")
 p.add_argument("--kmax", type=int, default=16, help="消息链条数 (每条 1024 token)")
 p.add_argument("--phase", default="bigpf", choices=["sanity", "bigpf", "decode", "ttft"])

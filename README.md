@@ -72,7 +72,7 @@ python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|
 
 ## 权重
 
-权重不在本仓库, 两个目录各由一个环境变量控制完整路径 (默认值为本人本机路径): `GLM_MODELS` = 引擎权重目录 (默认 /mnt/tmp/models/glm53_local), `GLM_POLLARD` = tokenizer/模板所在目录 (默认 /mnt/tmp/models/glm53_pollard_gptq):
+权重不在本仓库, 两个目录各由一个环境变量控制完整路径 (默认值为本人本机路径): `GLM_MODELS` = 引擎权重目录 (默认 /mnt/tmp/models/glm53_local), `GLM_POLLARD` = tokenizer/模板所在目录 (默认 /root/local_llm/repos/outside/glm53_pollard_gptq):
 
 - 引擎权重目录 (`$GLM_MODELS`) — 引擎实际读取的纯二进制 (布局见 [docs/local_format.md](docs/local_format.md)): `cuda/` 9 个文件 (q4_K 注意力等, 13GB) + `npu_experts/` 按层整合的专家 int4 (348GB, 8 芯 kernel 布局在加载期生成)
 - 下载: 全部 84 个文件的完整 HF 镜像 [jtc1246/glm5.3-mixed-huawei-cuda](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda) (revision [`4cea91a5`](https://huggingface.co/jtc1246/glm5.3-mixed-huawei-cuda/tree/4cea91a514229f739db005f3ccca33f8c30cf86f), 远端 LFS sha256 与本地逐字节一致, 含逐文件清单 glm53_local_manifest.json 与生成日志 mirror.log)

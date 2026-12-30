@@ -3,7 +3,7 @@
 #         | gate_scale[256个][2048,48]bf16 | up_scale 同 | down_scale[256个][6144,16]bf16
 import json, struct, sys, os, time
 
-SRC_DIR = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # pollard 原始分片目录
+SRC_DIR = os.environ.get('GLM_POLLARD', '/root/local_llm/repos/outside/glm53_pollard_gptq')  # pollard 原始分片目录
 LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录  # 权重根目录 (环境变量可覆盖)
 SRC = SRC_DIR
 OUT = f'{LOCAL}/npu_experts'

@@ -11,7 +11,7 @@ source $CANN_HOME/set_env.sh && python -u server.py [参数]   # 仓库根的 st
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
 | `--model-dir` | `$GLM_MODELS` (默认 /mnt/tmp/models/glm53_local) | 引擎权重目录 (完整路径) |
-| `--tokenizer` | `$GLM_POLLARD/tokenizer.json` (默认 /mnt/tmp/models/glm53_pollard_gptq/) | tokenizer.json |
+| `--tokenizer` | `$GLM_POLLARD/tokenizer.json` (默认 /root/local_llm/repos/outside/glm53_pollard_gptq/) | tokenizer.json |
 | `--host` / `--port` | 0.0.0.0 / 8000 | port 0 表示自动分配, 实际端口见启动完成日志 |
 | `--gpu` | 0 | CUDA GPU 编号 |
 | `--ctx` | 引擎默认 (1048576) | 最大上下文 (prompt + 输出), 即 GLM_CTX |
