@@ -6,8 +6,8 @@ import argparse, ctypes, sys, time
 import numpy as np
 from tokenizers import Tokenizer
 
-LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 VOCAB = 154880
 PROMPT = '请用中文详细介绍一下快速排序算法的原理、复杂度和一个 C 语言实现。'
 

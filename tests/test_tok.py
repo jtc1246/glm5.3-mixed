@@ -5,7 +5,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__)))) 
 from tokenizers import Tokenizer
 import glm_tok
 
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 PATH = f"{MODEL}/tokenizer.json"
 t0 = time.time()
 glm_tok.load(PATH)

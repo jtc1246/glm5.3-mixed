@@ -8,8 +8,8 @@ sys.path.insert(0, f'{ROOT}/vendor')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-NONEXPERT = os.environ.get('GLM_NONEXPERT', '/mnt/tmp/glm53_official_nonexpert')  # 官方非专家原值目录
-CUDA_PART = os.environ.get('GLM_CUDA_PART', '/mnt/tmp/glm53_cuda_part')  # cuda 中间产物目录  # 权重根目录 (环境变量可覆盖)
+NONEXPERT = os.environ.get('GLM_NONEXPERT', '/root/local_llm/tmp_models/glm53_official_nonexpert')  # 官方非专家原值目录
+CUDA_PART = os.environ.get('GLM_CUDA_PART', '/root/local_llm/tmp_models/glm53_cuda_part')  # cuda 中间产物目录  # 权重根目录 (环境变量可覆盖)
 SRC = f'{NONEXPERT}/nonexpert.safetensors'
 OUT_DIR = CUDA_PART
 OUT = os.path.join(OUT_DIR, 'cuda_weights.safetensors')

@@ -2,7 +2,7 @@
 import os
 import numpy as np
 
-LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录  # 权重根目录 (环境变量可覆盖)
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录  # 权重根目录 (环境变量可覆盖)
 PATH = f'{LOCAL}/cuda/lm_head.fp16.bin'
 VOCAB, D = 154880, 6144
 rng = np.random.default_rng(7)

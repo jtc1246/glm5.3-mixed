@@ -180,7 +180,7 @@ def test_long(): # 一直不返回结束 token: 生成到上下文用完, finish
 
 def main():
     global G_base, G_args
-    pollard = os.environ.get("GLM_POLLARD", "/mnt/tmp/glm53_pollard_gptq")
+    pollard = os.environ.get("GLM_POLLARD", "/mnt/tmp/models/glm53_pollard_gptq")
     p = argparse.ArgumentParser()
     p.add_argument("--base", default="http://127.0.0.1:8000/v1")
     p.add_argument("--tokenizer", default=f"{pollard}/tokenizer.json", help="tokenizer.json 路径 (回放测试用 glm_tok 分词)")

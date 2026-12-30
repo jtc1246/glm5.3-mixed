@@ -6,7 +6,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import glm_tok
 import server
 
-MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
+MODEL = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # tokenizer/模板目录 (环境变量可覆盖)
 glm_tok.load(f"{MODEL}/tokenizer.json")
 C = glm_tok.CTL
 enc = glm_tok.encode
@@ -71,7 +71,7 @@ ids_a = server.build_tokens([U, {"role": "assistant", "content": [{"type": "text
 chk("cont_out 正文段 (分段列表拼成一个续写段)", co == {"text": "部分正文", "ids": enc("部分正文")} and ids_a == server.build_tokens([U, {"role": "assistant", "content": "部分正文"}], True, "max", "content"))
 
 # 输出 token 缓存: 续写段照常查库 (查到用生成时的 token); 结束后 已提交+生成 拼成整体存回
-TMP = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tokdb_cont_tmp")
+TMP = "/root/local_llm/test_kv_caches/glm_tokdb_cont_tmp"
 os.makedirs(TMP, exist_ok=True)
 server.open_tokdb(TMP)
 custom = [11, 22, 33] # 故意与分词结果不同, 模拟生成时存下的 token 序列

@@ -9,7 +9,7 @@ sys.path.insert(0, f'{ROOT}/tests')
 from gguf import quants as gq
 from gguf import GGMLQuantizationType
 
-LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
+LOCAL = os.environ.get('GLM_MODELS', '/mnt/tmp/models/glm53_local')  # 引擎权重目录 (环境变量可覆盖)
 D, VOCAB, NL, ND = 6144, 154880, 78, 3
 QL, KVL, RP, KVD, NH, QKH = 2048, 512, 64, 576, 64, 256
 FFD, FFE, NE, TOPK = 12288, 2048, 256, 8

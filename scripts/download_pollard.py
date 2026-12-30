@@ -4,7 +4,7 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = os.path.dirname(os.path.abspath(__file__))
 files = json.load(open(f'{HERE}/pollard_files.json'))
 skip_shards = set(json.load(open(f'{HERE}/pollard_skip_shards.json')))
-DST = os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')  # 下载目标目录 (环境变量可覆盖)
+DST = os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')  # 下载目标目录 (环境变量可覆盖)
 BASE = 'https://huggingface.co/bot-lab-21/GLM-5.3-Int4-Int8Mix-Pollard-GPTQ/resolve/main/'
 files = [(p, s) for p, s in files if not p.startswith('mtp-draft-gptq-int8/') and p not in skip_shards]
 lock = threading.Lock()

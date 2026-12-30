@@ -665,8 +665,8 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     global G_args, G_cache_dir
     p = argparse.ArgumentParser(description="GLM-5.3 OpenAI 兼容服务 (NPU+CUDA 混合推理引擎)")
-    p.add_argument("--model-dir", default=os.environ.get("GLM_MODELS", "/mnt/tmp/glm53_local"), help="引擎权重目录 (完整路径)")
-    p.add_argument("--tokenizer", default=f"{os.environ.get('GLM_POLLARD', '/mnt/tmp/glm53_pollard_gptq')}/tokenizer.json", help="tokenizer.json 路径")
+    p.add_argument("--model-dir", default=os.environ.get("GLM_MODELS", "/mnt/tmp/models/glm53_local"), help="引擎权重目录 (完整路径)")
+    p.add_argument("--tokenizer", default=f"{os.environ.get('GLM_POLLARD', '/mnt/tmp/models/glm53_pollard_gptq')}/tokenizer.json", help="tokenizer.json 路径")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000, help="0 表示由系统自动分配, 实际端口见启动完成的日志")
     p.add_argument("--gpu", type=int, default=0, help="CUDA GPU 编号")
