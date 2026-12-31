@@ -12,6 +12,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <immintrin.h>
 #include <cstdio>
 #include <cstdlib>
@@ -222,41 +223,63 @@ void pack_expert_chip(const uint8_t* lay, int e, int c, uint8_t* out) {
             }
 }
 
-// 全量权重加载: 逐层 读 layer bin (预取线程) -> 32 线程 pack 成 8 芯 kernel 布局 (奇偶双 pinned) -> 8 线程 h2d (与下层 pack 重叠)
+// 全量权重加载: 全部层的装配内存启动时一次 mmap 虚拟分配 (不触碰, 物理页由读入时产生, pack 完一层立即 madvise 归还);
+// 8 个读 worker 动态领 64MB 块任务 (每任务独立 open + O_DIRECT, 目标地址随任务带上, 直接读到位, 零 memcpy);
+// 读完的块进有界完成队列 (唯一的读侧阻塞点: 队列满, pack 消费时弹出) -> 32 线程 pack 成 8 芯 kernel 布局 (奇偶双 pinned) -> 8 线程 h2d (与下层 pack 重叠)
 void load_all(const char* dir) {
     double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
-    uint8_t* raw[2];
-    for (int b = 0; b < 2; b++) if (posix_memalign((void**)&raw[b], 4096, SRC_LAYER_B)) { fprintf(stderr, "❌ 源缓冲分配失败\n"); _Exit(1); } // 4K 对齐供 O_DIRECT
-    std::atomic<int> rd_done{-1}, pk_done{-1};
-    std::thread reader([&] {
-        for (int m = 0; m < N_MOE; m++) {
-            while (pk_done.load(std::memory_order_acquire) < m - 2) {} // raw 双缓冲: 等 m-2 层 pack 完才可覆盖
+    uint8_t* base = (uint8_t*)mmap(nullptr, (uint64_t)N_MOE * SRC_LAYER_B, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    if (base == MAP_FAILED) { fprintf(stderr, "❌ 装配内存 mmap 失败\n"); _Exit(1); } // 374GB 纯虚拟地址, 不预触碰
+    const uint64_t RD_CHUNK_B = 64ull << 20; // 读任务粒度 (4K 整倍数, 满足 O_DIRECT 对齐)
+    const int CPL = (int)((SRC_LAYER_B + RD_CHUNK_B - 1) / RD_CHUNK_B); // 每层任务数
+    const int BQ_CAP = 48; // 完成队列容量: 读最多领先 pack 消费 48+8 块 (~3.5GB 物理页在飞)
+    std::deque<int> bq; // 完成通知队列 (元素 = 块所属层号)
+    std::mutex bq_mu;
+    std::condition_variable cv_push, cv_pop;
+    std::atomic<int> rd_left[N_MOE]; // 每层未完成块数 (pack 主循环弹队列时递减), 归零即该层就绪
+    for (int m = 0; m < N_MOE; m++) rd_left[m].store(CPL);
+    std::atomic<uint64_t> rd_next{0}; // 全局任务号: worker 动态领取, 层 = t/CPL, 块 = t%CPL
+    std::vector<std::thread> rws;
+    for (int w = 0; w < 8; w++) rws.emplace_back([&] {
+        while (true) {
+            uint64_t t = rd_next.fetch_add(1);
+            if (t >= (uint64_t)N_MOE * CPL) break;
+            int m = (int)(t / CPL), c = (int)(t % CPL);
+            uint64_t off = (uint64_t)c * RD_CHUNK_B, len = std::min(RD_CHUNK_B, SRC_LAYER_B - off);
+            uint8_t* dst = base + (uint64_t)m * SRC_LAYER_B + off; // 目标地址随任务确定, 直接读到位
             char p[512];
             snprintf(p, sizeof(p), "%s/npu_experts/layer_%02d.bin", dir, m + 3);
-            int fd = open(p, O_RDONLY | O_DIRECT); // 绕过 page cache (374GB 流读会反复逐出); 文件/分段大小都是 512 整倍数
+            int fd = open(p, O_RDONLY | O_DIRECT); // 每任务独立打开; O_DIRECT 绕过 page cache (374GB 流读会反复逐出)
             if (fd < 0) fd = open(p, O_RDONLY); // 文件系统不支持 O_DIRECT 则回退
             if (fd < 0) { fprintf(stderr, "❌ 打不开 %s\n", p); _Exit(1); }
-            uint8_t* dst = raw[m & 1];
-            std::vector<std::thread> rts;
-            for (int t = 0; t < 8; t++) rts.emplace_back([&, t] {
-                uint64_t a = SRC_LAYER_B * t / 8, b = SRC_LAYER_B * (t + 1) / 8;
-                for (uint64_t got = a; got < b;) {
-                    ssize_t r = pread(fd, dst + got, b - got, got);
-                    if (r <= 0) { fprintf(stderr, "❌ pread layer_%02d\n", m + 3); _Exit(1); }
-                    got += r;
-                }
-            });
-            for (auto& t2 : rts) t2.join();
+            for (uint64_t got = 0; got < len;) {
+                ssize_t r = pread(fd, dst + got, len - got, off + got);
+                if (r <= 0) { fprintf(stderr, "❌ pread layer_%02d\n", m + 3); _Exit(1); }
+                got += r;
+            }
             close(fd);
-            rd_done.store(m, std::memory_order_release);
+            std::unique_lock<std::mutex> lk(bq_mu);
+            cv_push.wait(lk, [&] { return (int)bq.size() < BQ_CAP; }); // 唯一的读侧阻塞点: 队列满
+            bq.push_back(m);
+            cv_pop.notify_one();
         }
     });
     std::vector<std::thread> h2d; // 在飞 h2d 线程 (1/4 层块粒度, 与后续 pack 重叠)
     for (int m = 0; m < N_MOE; m++) {
-        while (rd_done.load(std::memory_order_acquire) < m) {}
+        while (rd_left[m].load(std::memory_order_relaxed) > 0) { // 弹完成队列直到本层就绪 (附带推进后面层的计数)
+            int im;
+            {
+                std::unique_lock<std::mutex> lk(bq_mu);
+                cv_pop.wait(lk, [&] { return !bq.empty(); });
+                im = bq.front();
+                bq.pop_front();
+                cv_push.notify_one();
+            }
+            rd_left[im].fetch_sub(1, std::memory_order_relaxed);
+        }
         for (auto& t2 : h2d) t2.join(); // 等 m-1 层 h2d 完 (m+1 层 pack 复用其 pinned 奇偶)
         h2d.clear();
-        const uint8_t* src = raw[m & 1];
+        const uint8_t* src = base + (uint64_t)m * SRC_LAYER_B;
         const int CHUNK = N_NPU_EXP / 4; // 61 专家/块: pack 完一块立即起该块 h2d, 与下一块 pack 重叠
         for (int k0 = 0; k0 < N_NPU_EXP; k0 += CHUNK) {
             std::atomic<int> next{GPU_PER_LAYER + k0}; // 专家 0..GPU_PER_LAYER-1 留 GPU
@@ -284,12 +307,11 @@ void load_all(const char* dir) {
                 }
             });
         }
-        pk_done.store(m, std::memory_order_release);
+        madvise(base + (uint64_t)m * SRC_LAYER_B, SRC_LAYER_B, MADV_DONTNEED); // 本层已 pack 进 pinned, 立即归还物理页
     }
     for (auto& t2 : h2d) t2.join();
-    reader.join();
-    free(raw[0]);
-    free(raw[1]);
+    for (auto& t2 : rws) t2.join();
+    munmap(base, (uint64_t)N_MOE * SRC_LAYER_B);
     std::vector<std::thread> fts; // 加载期 pinned staging 释放 (需各自 context)
     for (int c = 0; c < NCHIP; c++) fts.emplace_back([c] {
         ck(aclrtSetCurrentContext(G_chips[c].ctx), "free ctx");
