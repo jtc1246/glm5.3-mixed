@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <dlfcn.h>
 #include <fcntl.h>
 #include <mutex>
 #include <thread>
@@ -324,15 +325,67 @@ void load_all(const char* dir) {
     fprintf(stderr, "ℹ️ NPU 权重加载+repack 完成 (%.1fGB 源 -> 8 芯 x %.1fGB, %.1fs)\n", SRC_LAYER_B * N_MOE / 1e9, LAYER_BYTES * N_MOE / 1e9, t1 - t0);
 }
 
+int G_chip_dev[NCHIP]; // 槽位 c -> ACL 逻辑设备号 (pick_cards 按整卡填充)
+
+// 以整卡为单位选 NCHIP/2 张卡 (每卡 2 芯, 不允许拆卡)。GLM_NPU_CARDS=逗号分隔卡号 (npu-smi info -m 的 NPU ID) 显式指定,
+// 数量必须正好 NCHIP/2、卡号必须存在且不重复; 不传则默认从卡号 58000 起升序选, 到头回绕到更小的卡号继续升序。
+// 卡号/逻辑号通过驱动 dcmi 枚举 (libdcmi.so 无头文件, 按官方 DCMI API 原型 dlsym)
+void pick_cards() {
+    void* h = dlopen("libdcmi.so", RTLD_NOW);
+    if (!h) h = dlopen("/usr/local/Ascend/driver/lib64/driver/libdcmi.so", RTLD_NOW); // 驱动默认安装路径
+    if (!h) { fprintf(stderr, "❌ 打不开 libdcmi.so (需要 NPU 驱动): %s\n", dlerror()); _Exit(1); }
+    int (*d_init)(void) = (int (*)(void))dlsym(h, "dcmi_init");
+    int (*d_cards)(int*, int*, int) = (int (*)(int*, int*, int))dlsym(h, "dcmi_get_card_list");
+    int (*d_ndev)(int, int*) = (int (*)(int, int*))dlsym(h, "dcmi_get_device_num_in_card");
+    int (*d_lid)(int*, int, int) = (int (*)(int*, int, int))dlsym(h, "dcmi_get_device_logic_id");
+    if (!d_init || !d_cards || !d_ndev || !d_lid) { fprintf(stderr, "❌ libdcmi.so 缺少所需符号\n"); _Exit(1); }
+    int r = d_init();
+    if (r != 0) { fprintf(stderr, "❌ dcmi_init 失败: %d\n", r); _Exit(1); }
+    int n = 0, ids[64];
+    r = d_cards(&n, ids, 64);
+    if (r != 0 || n <= 0) { fprintf(stderr, "❌ dcmi 枚举 NPU 卡失败 (ret=%d, n=%d)\n", r, n); _Exit(1); }
+    std::vector<int> sel;
+    const char* env = getenv("GLM_NPU_CARDS");
+    if (env) {
+        char buf[512];
+        snprintf(buf, sizeof(buf), "%s", env);
+        for (char* t = strtok(buf, ","); t; t = strtok(nullptr, ",")) sel.push_back(atoi(t));
+        if ((int)sel.size() != NCHIP / 2) { fprintf(stderr, "❌ GLM_NPU_CARDS 需要正好 %d 个卡号 (每卡 2 芯 x %d 芯), 实际给了 %d 个\n", NCHIP / 2, NCHIP, (int)sel.size()); _Exit(1); }
+        for (int i = 0; i < NCHIP / 2; i++) {
+            if (std::find(ids, ids + n, sel[i]) == ids + n) { fprintf(stderr, "❌ 卡号 %d 不存在 (机器上有:", sel[i]); for (int j = 0; j < n; j++) fprintf(stderr, " %d", ids[j]); fprintf(stderr, ")\n"); _Exit(1); }
+            for (int j = 0; j < i; j++) if (sel[j] == sel[i]) { fprintf(stderr, "❌ 卡号 %d 重复\n", sel[i]); _Exit(1); }
+        }
+    } else {
+        if (n < NCHIP / 2) { fprintf(stderr, "❌ 机器上只有 %d 张卡, 需要 %d 张\n", n, NCHIP / 2); _Exit(1); }
+        std::vector<int> all(ids, ids + n);
+        auto grp = [](int x) { return x >= 58000 ? 0 : 1; }; // 组0 = >=58000 升序优先, 组1 = 回绕到更小的卡号
+        std::sort(all.begin(), all.end(), [&](int a, int b) { return grp(a) != grp(b) ? grp(a) < grp(b) : a < b; });
+        sel.assign(all.begin(), all.begin() + NCHIP / 2);
+    }
+    for (int i = 0; i < NCHIP / 2; i++) {
+        int nd = 0;
+        r = d_ndev(sel[i], &nd);
+        if (r != 0 || nd != 2) { fprintf(stderr, "❌ 卡 %d 芯片数 %d != 2 (ret=%d), 必须整卡使用\n", sel[i], nd, r); _Exit(1); }
+        for (int d = 0; d < 2; d++) {
+            r = d_lid(&G_chip_dev[i * 2 + d], sel[i], d);
+            if (r != 0) { fprintf(stderr, "❌ 卡 %d 取芯 %d 逻辑号失败: %d\n", sel[i], d, r); _Exit(1); }
+        }
+    }
+    fprintf(stderr, "ℹ️ NPU 选卡%s:", env ? " (GLM_NPU_CARDS)" : " (默认: 从 58000 起升序回绕)");
+    for (int i = 0; i < NCHIP / 2; i++) fprintf(stderr, " %d(芯%d,%d)", sel[i], G_chip_dev[i * 2], G_chip_dev[i * 2 + 1]);
+    fprintf(stderr, "\n");
+}
+
 void init(const char* dir) {
+    pick_cards();
     ck(aclInit(nullptr), "aclInit");
     double t0 = (double)clock() / CLOCKS_PER_SEC;
     (void)t0;
     std::vector<std::thread> ths;
     for (int c = 0; c < NCHIP; c++) ths.emplace_back([c] {
         Chip& ch = G_chips[c];
-        ck(aclrtSetDevice(c), "SetDevice");
-        ck(aclrtCreateContext(&ch.ctx, c), "CreateContext");
+        ck(aclrtSetDevice(G_chip_dev[c]), "SetDevice");
+        ck(aclrtCreateContext(&ch.ctx, G_chip_dev[c]), "CreateContext");
         ck(aclrtCreateStreamWithConfig(&ch.st, 0, ACL_STREAM_FAST_LAUNCH | ACL_STREAM_FAST_SYNC), "CreateStream");
         ck(aclrtMalloc(&ch.d_w, LAYER_BYTES * N_MOE + EXP_BYTES, ACL_MEM_MALLOC_HUGE_FIRST), "Malloc blob"); // 多一个专家槽 = BAR 标志页的洞
         auto al = [&](void** p, size_t n) {

@@ -56,7 +56,7 @@ source $CANN_HOME/set_env.sh   # 必须, 否则 dlopen libacl_rt.so 失败
 python -u glm_chat.py "你的问题" --max-tokens 200 [--effort low|medium|high|max] [--temp 0.7] [--raw]
 ```
 
-环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_PROF=1/2/3` 输出相位分解 (≥2 时 prefill 强制串行); `GLM_CTX` 改 KV 容量 (默认 1048576); `GLM_KV_CPU=1` + `GLM_KV_CPU_CTX=N` 把 KV 的后段 N 个 token 放到 host 内存 (此时 GLM_CTX 是 GPU 段、允许 0, 总容量为两者之和且 ≤1M, 详见 [docs/kv_cpu.md](docs/kv_cpu.md))。
+环境变量: `GLM_NPU=0` 回退纯 GPU + 专家盘上流式 (慢, A/B 用); `GLM_NPU_CARDS` 逗号分隔的 4 个 NPU 卡号 (npu-smi info -m 的 NPU ID, 整卡选取; 不传默认从卡号 58000 起升序选、到头回绕到更小的); `GLM_PROF=1/2/3` 输出相位分解 (≥2 时 prefill 强制串行); `GLM_CTX` 改 KV 容量 (默认 1048576); `GLM_KV_CPU=1` + `GLM_KV_CPU_CTX=N` 把 KV 的后段 N 个 token 放到 host 内存 (此时 GLM_CTX 是 GPU 段、允许 0, 总容量为两者之和且 ≤1M, 详见 [docs/kv_cpu.md](docs/kv_cpu.md))。
 
 ## 目录
 

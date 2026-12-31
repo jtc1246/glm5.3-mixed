@@ -70,6 +70,7 @@ chunk = 1024 token (GLM_PF_CHUNK 可缩)。相邻两个 chunk (A, B) 组成一�
 | GLM_KV_CPU=1 | 开启 KV host 分层 (见 §2), 不设置为全 GPU 老路径 |
 | GLM_KV_CPU_CTX | host 段 token 数 (开启时必填, ≥1); 总容量 = GLM_CTX + 此值, 超过 1048576 报错 |
 | GLM_NPU=0 | 回退纯 GPU + 专家盘上流式 (轻量 init, 单元测试用) |
+| GLM_NPU_CARDS | 逗号分隔的 4 个 NPU 卡号 (npu-smi info -m 的 NPU ID), 整卡选取, 数量/存在性/重复都会校验; 不传默认从卡号 58000 起升序选、到头回绕到更小的 |
 | GLM_GRAPH=0 | 关 decode CUDA Graph |
 | GLM_PROF=1/2/3 | 相位分解 (decode 与 prefill; >=2 时 prefill 强制串行以便逐相位同步计时) |
 | GLM_PF_CHUNK | 缩小 prefill chunk 做对照 |
